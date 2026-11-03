@@ -8,6 +8,8 @@ import requests
 import streamlit as st
 
 import config_texts as T
+import sources_wikisource as W
+from llm import RateLimited, chat_json
 
 st.set_page_config(page_title="ג'מי משפט", page_icon="⚖️", layout="centered")
 
@@ -70,6 +72,10 @@ p.gm-sub { text-align: center; opacity: 0.85; font-size: 1.1rem; margin-top: 0.2
 .gm-raw { background: #1e1e1e; border: 1px solid #444; color: #ddd; white-space: pre-wrap; }
 .gm-final { background: #1d2b22; border: 1px solid #3c7a52; color: #dcefe2; font-size: 0.95rem; }
 .gm-contact-name { font-weight: 700; }
+.gm-sources a { color: #8cc8ff; text-decoration: none; }
+.gm-sources a:hover { text-decoration: underline; }
+.gm-attrib { font-size: 0.8rem; opacity: 0.7; margin: 0.5rem 0 0 0; }
+.gm-lawtext { direction: rtl; text-align: right; line-height: 1.7; margin-bottom: 0.9rem; font-size: 0.93rem; }
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -140,17 +146,9 @@ def render_emergency(flags: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Groq call
+# Groq answer call
 # ---------------------------------------------------------------------------
-class RateLimited(Exception):
-    pass
-
-
-class GroqFailed(Exception):
-    pass
-
-
-OPTIONAL_PARAMS = {
+ANSWER_PARAMS = {
     "temperature": 0.2,
     "reasoning_effort": "low",
     "max_completion_tokens": 1800,
@@ -159,52 +157,29 @@ OPTIONAL_PARAMS = {
 
 
 @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
-def ask_groq(normalized_question: str, is_emergency: bool, prompt_version: str) -> str:
+def ask_groq(normalized_question: str, is_emergency: bool, prompt_version: str, sources_text: str) -> str:
     """Return the model's raw text. Errors raise (and are therefore not cached).
 
-    prompt_version is part of the cache key so old answers are dropped when the prompt changes.
+    prompt_version and sources_text are part of the cache key, so a changed prompt or
+    different retrieved sources never reuse an old answer.
     """
-    from groq import Groq
-    import groq as groq_lib
-
-    client = Groq(api_key=st.secrets["GROQ_API_KEY"], max_retries=0, timeout=60)
     user_msg = (
         f"is_emergency: {'true' if is_emergency else 'false'}\n"
-        f"question: {normalized_question}"
+        f"question: {normalized_question}\n\n"
+        f"{sources_text}"
     )
     messages = [
         {"role": "system", "content": T.SYSTEM_PROMPT},
         {"role": "user", "content": user_msg},
     ]
-    params = dict(OPTIONAL_PARAMS)
-
-    for _ in range(len(OPTIONAL_PARAMS) + 1):
-        try:
-            resp = client.chat.completions.create(model=MODEL, messages=messages, **params)
-            return resp.choices[0].message.content or ""
-        except groq_lib.RateLimitError as e:
-            raise RateLimited() from e
-        except groq_lib.BadRequestError as e:
-            msg = str(e).lower()
-            bad = [p for p in params if p in msg]
-            if not bad:
-                raise GroqFailed() from e
-            params.pop(bad[0])  # remove only the rejected parameter, retry
-        except groq_lib.APIStatusError as e:
-            if getattr(e, "status_code", None) == 429:
-                raise RateLimited() from e
-            raise GroqFailed() from e
-        except Exception as e:  # network errors etc.
-            raise GroqFailed() from e
-    raise GroqFailed()
+    return chat_json(MODEL, messages, ANSWER_PARAMS)
 
 
 # ---------------------------------------------------------------------------
 # Rendering the answer
 # ---------------------------------------------------------------------------
-SOURCES_STAGE1 = (
-    "בגרסה הזו עדיין אין מקורות מאומתים. בשלב הבא נחבר את 'כל זכות' ואת 'ספר החוקים הפתוח'."
-)
+NO_SOURCES_TEXT = "לא נמצאו סעיפי חוק רלוונטיים. התשובה כללית בלבד."
+ATTRIBUTION = "נוסח החוקים: ספר החוקים הפתוח בוויקיטקסט (CC BY-SA). ייתכן שהנוסח שם אינו מעודכן לגמרי."
 FINAL_NOTE = (
     "⚖️ זה מידע כללי, לא ייעוץ משפטי. במקרה אמיתי כדאי להתייעץ עם עורך דין. "
     "ייתכן שאתם זכאים לסיוע משפטי חינם: בעניינים אזרחיים — הסיוע המשפטי של משרד המשפטים "
@@ -309,6 +284,55 @@ def sanitize_answer(data: dict) -> dict:
     return clean
 
 
+# ---------------------------------------------------------------------------
+# Citations: keep only [n] for sources we actually provided
+# ---------------------------------------------------------------------------
+_CITATION = re.compile(r"\[\s*(\d+(?:\s*[,،]\s*\d+)*)\s*\]")
+
+
+def clean_citations(text, valid: set):
+    """Return (text, used_numbers). Removes [n] whose n was not provided."""
+    if not isinstance(text, str):
+        return text, set()
+    used = set()
+
+    def _sub(m):
+        nums = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        keep = [n for n in nums if n in valid]
+        used.update(keep)
+        return "".join(f"[{n}]" for n in keep)
+
+    out = _CITATION.sub(_sub, text)
+    out = re.sub(r"[ \t]+([,.;:])", r"\1", out)
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    return out, used
+
+
+def apply_citations(data: dict, valid: set):
+    """Clean citations in every text field. Returns (data, used_numbers)."""
+    used = set()
+
+    def fix(v):
+        if isinstance(v, str):
+            out, u = clean_citations(v, valid)
+            used.update(u)
+            return out
+        if isinstance(v, list):
+            return [fix(x) for x in v]
+        if isinstance(v, dict):
+            return {k: fix(x) for k, x in v.items()}
+        return v
+
+    clean = {k: (v if k == "sources" else fix(v)) for k, v in data.items()}
+    for n in _as_list(data.get("sources")):
+        try:
+            if int(n) in valid:
+                used.add(int(n))
+        except (TypeError, ValueError):
+            continue
+    return clean, used
+
+
 def _as_list(value) -> list:
     if isinstance(value, list):
         return value
@@ -317,7 +341,32 @@ def _as_list(value) -> list:
     return [value]
 
 
-def render_answer(data: dict) -> None:
+def render_sources(sources: list, used: set, status: str) -> None:
+    shown = [s for s in sources if s["n"] in used] or sources
+    if not shown:
+        msg = NO_SOURCES_TEXT
+        box("gm-section", esc(msg), "מקורות")
+        return
+    lis = []
+    for s in shown:
+        label = f"[{s['n']}] {s['law_title']} — {s['section_label']}"
+        if s["section_title"]:
+            label += f": {s['section_title']}"
+        lis.append(f'<li><a href="{html.escape(s["url"], quote=True)}" target="_blank" rel="noopener">{esc(label)}</a></li>')
+    body = f'<ul class="gm-sources">{"".join(lis)}</ul><p class="gm-attrib">{esc(ATTRIBUTION)}</p>'
+    box("gm-section", body, "מקורות")
+    with st.expander("📖 הנוסח המלא של הסעיפים"):
+        for s in shown:
+            head = f"[{s['n']}] {s['law_title']} — {s['section_label']}"
+            if s["section_title"]:
+                head += f": {s['section_title']}"
+            st.markdown(
+                f'<div class="gm-lawtext"><b>{esc(head)}</b><br>{esc(s["text"])}</div>',
+                unsafe_allow_html=True,
+            )
+
+
+def render_answer(data: dict, sources: list, used: set, status: str) -> None:
     short = data.get("short_answer")
     if short:
         box("gm-short", esc(short), "בשורה אחת")
@@ -358,7 +407,7 @@ def render_answer(data: dict) -> None:
             lis.append(f"<li>{line}</li>")
         box("gm-section", f"<ul>{''.join(lis)}</ul>", "למי פונים")
 
-    box("gm-section", esc(SOURCES_STAGE1), "מקורות")
+    render_sources(sources, used, status)
 
     uncertainty = data.get("uncertainty")
     if isinstance(uncertainty, str) and uncertainty.strip():
@@ -447,9 +496,12 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             st.error("חסר מפתח הגישה לשירות התשובות (GROQ_API_KEY). יש להוסיף אותו בהגדרות ה-Secrets של האפליקציה.")
         else:
             raw = None
+            with st.spinner("🔎 מחפש בספר החוקים הפתוח..."):
+                retrieval = W.retrieve(q)
+            sources = retrieval["sources"]
             try:
-                with st.spinner("ג'מי משפט חושב..."):
-                    raw = ask_groq(q, is_emergency, T.PROMPT_VERSION)
+                with st.spinner("✍️ כותב תשובה..."):
+                    raw = ask_groq(q, is_emergency, T.PROMPT_VERSION, W.format_sources_for_prompt(sources))
             except RateLimited:
                 st.warning("המכסה החינמית התמלאה לרגע. נסו שוב בעוד דקה.")
             except Exception:
@@ -457,10 +509,14 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
 
             if raw is not None:
                 data = parse_answer(raw)
+                valid = {s["n"] for s in sources}
                 if data is not None:
-                    render_answer(sanitize_answer(data))
+                    data, used = apply_citations(data, valid)
+                    render_answer(sanitize_answer(data), sources, used, retrieval["status"])
                 elif raw.strip():
-                    box("gm-raw", esc(strip_phones(raw)[0]))
+                    text, used = clean_citations(strip_phones(raw)[0], valid)
+                    box("gm-raw", esc(text))
+                    render_sources(sources, used, retrieval["status"])
                 else:
                     st.error("התקבלה תשובה ריקה. נסו שוב בעוד רגע.")
                 box("gm-final", esc(FINAL_NOTE))

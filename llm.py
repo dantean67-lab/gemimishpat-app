@@ -1,0 +1,43 @@
+"""Small Groq helper shared by the planner and the answer step."""
+
+import streamlit as st
+
+
+class RateLimited(Exception):
+    pass
+
+
+class GroqFailed(Exception):
+    pass
+
+
+def chat_json(model: str, messages: list, params: dict) -> str:
+    """Call Groq chat completions and return the raw text.
+
+    If the API rejects one of the optional params, only that param is removed and
+    the call is retried. Raises RateLimited on HTTP 429 and GroqFailed otherwise.
+    """
+    import groq as groq_lib
+    from groq import Groq
+
+    client = Groq(api_key=st.secrets["GROQ_API_KEY"], max_retries=0, timeout=60)
+    params = dict(params)
+    for _ in range(len(params) + 1):
+        try:
+            resp = client.chat.completions.create(model=model, messages=messages, **params)
+            return resp.choices[0].message.content or ""
+        except groq_lib.RateLimitError as e:
+            raise RateLimited() from e
+        except groq_lib.BadRequestError as e:
+            msg = str(e).lower()
+            bad = [p for p in params if p in msg]
+            if not bad:
+                raise GroqFailed() from e
+            params.pop(bad[0])  # remove only the rejected parameter, retry
+        except groq_lib.APIStatusError as e:
+            if getattr(e, "status_code", None) == 429:
+                raise RateLimited() from e
+            raise GroqFailed() from e
+        except Exception as e:  # network errors etc.
+            raise GroqFailed() from e
+    raise GroqFailed()
