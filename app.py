@@ -10,6 +10,7 @@ import streamlit as st
 import config_texts as T
 import sources_wikisource as W
 from llm import RateLimited, chat_json
+from llm import have_key as llm_have_key
 
 st.set_page_config(page_title="ג'מי משפט", page_icon="⚖️", layout="centered")
 
@@ -73,6 +74,8 @@ p.gm-sub { text-align: center; opacity: 0.85; font-size: 1.1rem; margin-top: 0.2
 .gm-final { background: #1d2b22; border: 1px solid #3c7a52; color: #dcefe2; font-size: 0.95rem; }
 .gm-contact-name { font-weight: 700; }
 .gm-sources a { color: #8cc8ff; text-decoration: none; }
+a.gm-cite { color: #8cc8ff; text-decoration: none; font-size: 0.85em; vertical-align: super; }
+a.gm-cite:hover { text-decoration: underline; }
 .gm-sources a:hover { text-decoration: underline; }
 .gm-attrib { font-size: 0.8rem; opacity: 0.7; margin: 0.5rem 0 0 0; }
 .gm-lawtext { direction: rtl; text-align: right; line-height: 1.7; margin-bottom: 0.9rem; font-size: 0.93rem; }
@@ -157,22 +160,77 @@ ANSWER_PARAMS = {
 
 
 @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
-def ask_groq(normalized_question: str, is_emergency: bool, prompt_version: str, sources_text: str) -> str:
+def ask_groq(
+    normalized_question: str,
+    is_emergency: bool,
+    prompt_version: str,
+    sources_text: str,
+    people_text: str,
+) -> str:
     """Return the model's raw text. Errors raise (and are therefore not cached).
 
-    prompt_version and sources_text are part of the cache key, so a changed prompt or
-    different retrieved sources never reuse an old answer.
+    prompt_version, sources_text and people_text are part of the cache key, so a changed
+    prompt or different retrieved sources never reuse an old answer.
     """
     user_msg = (
         f"is_emergency: {'true' if is_emergency else 'false'}\n"
         f"question: {normalized_question}\n\n"
+        f"{people_text}\n\n"
         f"{sources_text}"
     )
     messages = [
         {"role": "system", "content": T.SYSTEM_PROMPT},
         {"role": "user", "content": user_msg},
     ]
-    return chat_json(MODEL, messages, ANSWER_PARAMS)
+    raw = chat_json(MODEL, messages, ANSWER_PARAMS)
+    if english_words(raw):
+        # The model occasionally drops an English word mid-sentence. Ask once more.
+        retry = messages + [
+            {"role": "assistant", "content": raw},
+            {"role": "user", "content": T.HEBREW_REMINDER},
+        ]
+        try:
+            second = chat_json(MODEL, retry, ANSWER_PARAMS)
+        except RateLimited:
+            raise
+        except Exception:
+            return raw
+        if parse_answer(second) is not None and len(english_words(second)) < len(english_words(raw)):
+            return second
+    return raw
+
+
+_LATIN_WORD = re.compile(r"[A-Za-z]{3,}")
+
+
+def english_words(raw: str) -> list:
+    """Latin words inside the answer's values (the JSON keys themselves are English)."""
+    data = parse_answer(raw)
+    if data is None:
+        return []
+    texts = []
+
+    def walk(v):
+        if isinstance(v, str):
+            texts.append(v)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+
+    walk(data)
+    return _LATIN_WORD.findall(" ".join(texts))
+
+
+def strip_english(text):
+    """Last resort: drop a stray English word so the reader never sees one."""
+    if not isinstance(text, str) or not _LATIN_WORD.search(text):
+        return text
+    out = _LATIN_WORD.sub("", text)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return re.sub(r"\s+([,.;:!?])", r"\1", out).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -210,13 +268,20 @@ def parse_answer(raw: str):
 _LONG_NUMBER = re.compile(r"(?<![\d*])\d(?:[ \-\u2010-\u2013]?\d){6,}(?!\d)")
 # Star numbers, e.g. *2930
 _STAR_NUMBER = re.compile(r"\*\s?\d{3,5}(?!\d)")
-CONTACT_HOW_FALLBACK = "דרך האתר הרשמי של הגוף"
+# The short emergency numbers. The model may not write these either; the app adds them.
+_DIRECTORY_NUMBER = re.compile(
+    r"(?<![\d*])(?:" + "|".join(sorted(set(T.DIRECTORY_PHONES), key=len, reverse=True)) + r")(?!\d)"
+)
+# Contexts where such a short number is clearly not a phone number.
+_NOT_PHONE_BEFORE = re.compile(
+    r"(?:סעיף|סעיפים|תקנה|פרק|תוספת|גיל|בן|בת|שנת|עמוד|מספר|מס')\s*$"
+)
+_NOT_PHONE_AFTER = re.compile(
+    r"^\s*(?:ש\"ח|שקל|שקלים|₪|אגורות|ימים|יום|שנים|שנה|חודשים|חודש|שעות|שעה|דקות|אחוז|%)"
+)
 
 
 def _looks_like_phone(match_text: str) -> bool:
-    digits = re.sub(r"\D", "", match_text)
-    if digits in T.ALLOWED_PHONES:
-        return False
     if match_text.startswith("*"):
         return True
     groups = re.split(r"[ \-\u2010-\u2013]", match_text)
@@ -228,7 +293,11 @@ def _looks_like_phone(match_text: str) -> bool:
 
 
 def strip_phones(text):
-    """Return (clean_text, removed_anything) for one string."""
+    """Return (clean_text, removed_anything) for one string.
+
+    Every phone number is removed, including the emergency numbers: the model is
+    never the source of a number, so a number can never land on the wrong body.
+    """
     if not isinstance(text, str):
         return text, False
     removed = False
@@ -240,48 +309,334 @@ def strip_phones(text):
             return ""
         return m.group(0)
 
+    def _sub_short(m):
+        nonlocal removed
+        if _NOT_PHONE_BEFORE.search(m.string[: m.start()]) or _NOT_PHONE_AFTER.match(m.string[m.end():]):
+            return m.group(0)
+        removed = True
+        return ""
+
     out = _STAR_NUMBER.sub(_sub, text)
     out = _LONG_NUMBER.sub(_sub, out)
+    out = _DIRECTORY_NUMBER.sub(_sub_short, out)
     if removed:
         out = re.sub(r"\(\s*\)", "", out)
         # dangling Hebrew prefix left behind, e.g. "התקשרו ל-" or "או"
         out = re.sub(r"(?<![\u05d0-\u05ea])[לבו]-(?=\s|[,.;:]|$)", "", out)
         out = re.sub(r"(?<![\u05d0-\u05ea])או\s*(?=[,.;:]|$)", "", out)
+        # dangling cue word left behind, e.g. "פנו למשטרה בטלפון ."
+        out = re.sub(
+            r"(?<![\u05d0-\u05ea])(?:בטלפון|בטל'|טלפון|טל'|חייגו|חייג|התקשרו|התקשר|במספר|למספר)"
+            r"\s*(?=[,.;:)]|$)",
+            "",
+            out,
+        )
         out = re.sub(r"[ \t]{2,}", " ", out)
         out = re.sub(r"\s+([,.;:!?)])", r"\1", out)
         out = re.sub(r"[:\-–—]\s*([,.;]|$)", r"\1", out).strip()
     return out, removed
 
 
-def sanitize_answer(data: dict) -> dict:
-    """Remove phone numbers that are not on the allowed list from every text field."""
+# ---------------------------------------------------------------------------
+# Contact directory: the app, not the model, attaches the phone number
+# ---------------------------------------------------------------------------
+def _norm_contact(text: str) -> str:
+    """Fold quote marks and final letters so 'מד״א' and 'מדא' match the same entry."""
+    t = _strip_niqqud(str(text or ""))
+    return re.sub(r"[\"\'״׳\u2018-\u201d]", "", t)
+
+
+_DIRECTORY = [
+    {
+        **e,
+        "norm_keywords": [_norm_contact(k) for k in e["keywords"]],
+        "norm_exclude": [_norm_contact(k) for k in e.get("exclude", [])],
+    }
+    for e in T.CONTACT_DIRECTORY
+]
+
+
+def match_contact(name: str):
+    """Return the directory entry whose keywords appear in this body's name.
+
+    An entry's "exclude" words block the match, so a different body with a similar
+    name (e.g. משרד העבודה והרווחה) never gets another body's number.
+    """
+    norm = _norm_contact(name)
+    if not norm:
+        return None
+    for entry in _DIRECTORY:
+        if any(k and k in norm for k in entry["norm_exclude"]):
+            continue
+        if any(k and k in norm for k in entry["norm_keywords"]):
+            return entry
+    return None
+
+
+def fix_contacts(raw_contacts: list) -> list:
+    """Build who_to_contact: a known body gets its own number, anything else no number."""
+    out = []
+    for c in raw_contacts:
+        if not isinstance(c, dict):
+            text = strip_phones(c)[0]
+            if str(text).strip():
+                out.append({"name": str(text).strip(), "how": "", "why": ""})
+            continue
+        name = str(c.get("name", "")).strip()
+        entry = match_contact(name)  # matched on the model's raw name, before stripping
+        why = strip_phones(c.get("why", ""))[0]
+        if entry:
+            out.append({"name": entry["label"], "how": f"בטלפון {entry['phone']}", "why": why})
+            continue
+        how, removed = strip_phones(c.get("how", ""))
+        how = str(how).strip()
+        if removed or not how:
+            how = T.CONTACT_HOW_FALLBACK
+        clean_name = strip_phones(name)[0].strip()
+        if clean_name or why:
+            out.append({"name": clean_name, "how": how, "why": why})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The age-12 rule may never be applied to an adult (enforced in code)
+# ---------------------------------------------------------------------------
+# Grown-ups who appear in these stories. A parent or teacher is never a minor.
+ADULT_WORDS = [
+    "אבא", "אב", "אמא", "אם", "הורה", "הורים", "אפוטרופוס",
+    "מורה", "מדריך", "מדריכה", "מאמן", "מאמנת", "יועץ", "יועצת",
+    "מעסיק", "מעסיקה", "מנהל", "מנהלת", "שוטר", "שוטרת", "מבוגר", "מבוגרת",
+]
+_ADULT_ALT = "|".join(sorted((re.escape(w) for w in ADULT_WORDS), key=len, reverse=True))
+_CHILD_ALT = "ילד|ילדה|ילדים|קטין|קטינה|קטינים|קטינות|נער|נערה|תלמיד|תלמידה"
+_AGE_RULE = re.compile(r"(?:מתחת ל|מ)?גיל\s*12")
+
+# "הילד והאב" / "הילד או האבא" right before an age-12 sentence: drop the adult.
+_PAIR_CHILD_FIRST = re.compile(
+    rf"((?:ה?(?:{_CHILD_ALT}))\w*)\s*(?:,\s*)?(?:ו|או)\s*(ה?(?:{_ADULT_ALT}))\b"
+)
+_PAIR_ADULT_FIRST = re.compile(
+    rf"(?:ה?(?:{_ADULT_ALT}))\b\s*(?:,\s*)?(?:ו|או)\s*((?:ה?(?:{_CHILD_ALT}))\w*)"
+)
+_NEAR = 70  # how far after the pair the age-12 rule still counts as the same sentence
+
+
+def _is_adult(who: str) -> bool:
+    words = re.findall(r"[א-ת]+", _strip_niqqud(str(who or "")))
+    for w in words:
+        bare = w[1:] if w[:1] == "ה" and len(w) > 2 else w
+        if bare in ADULT_WORDS:
+            return True
+    return False
+
+
+def drop_adult_from_age_rule(text):
+    """Remove an adult from a sentence that applies the under-12 rule to them."""
+    if not isinstance(text, str) or not _AGE_RULE.search(text):
+        return text
+
+    collapsed = []
+
+    def _pair(m, keep_group):
+        tail = m.string[m.end(): m.end() + _NEAR]
+        if _AGE_RULE.search(tail):
+            collapsed.append(m.end(keep_group))
+            return m.group(keep_group)
+        return m.group(0)
+
+    out = _PAIR_CHILD_FIRST.sub(lambda m: _pair(m, 1), text)
+    collapsed.clear()
+    out = _PAIR_ADULT_FIRST.sub(lambda m: _pair(m, 1), out)
+    if collapsed or _PAIR_CHILD_FIRST.search(text):
+        out = _singularize_after(out)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
+# Two people became one, so the plural that followed them has to follow suit.
+_PLURAL_FIX_M = {
+    "קטינים": "קטין", "ילדים": "ילד", "הם": "הוא", "נושאים": "נושא",
+    "אחראים": "אחראי", "חשופים": "חשוף", "עלולים": "עלול", "יהיו": "יהיה",
+}
+_PLURAL_FIX_F = {
+    "קטינים": "קטינה", "ילדים": "ילדה", "הם": "היא", "נושאים": "נושאת",
+    "אחראים": "אחראית", "חשופים": "חשופה", "עלולים": "עלולה", "יהיו": "תהיה",
+}
+_PLURAL_RE = re.compile(r"(?<![א-ת])(" + "|".join(_PLURAL_FIX_M) + r")(?![א-ת])")
+_FEMININE = re.compile(r"(?<![א-ת])ה?(?:ילדה|קטינה|נערה|תלמידה|בת)(?![א-ת])")
+
+
+def _singularize_after(text: str) -> str:
+    """Fix the plural agreement left behind when an adult was dropped from a pair."""
+    out = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if not _AGE_RULE.search(sentence):
+            out.append(sentence)
+            continue
+        table = _PLURAL_FIX_F if _FEMININE.search(sentence) else _PLURAL_FIX_M
+        out.append(_PLURAL_RE.sub(lambda m: table[m.group(1)], sentence))
+    return " ".join(out)
+
+
+def fix_adult_ages(data: dict) -> dict:
+    """Keep the under-12 rule away from adults, in the people list and in free text."""
     clean = dict(data)
     for key in ("short_answer", "law_explanation", "uncertainty"):
-        clean[key] = strip_phones(clean.get(key))[0]
-    clean["steps"] = [strip_phones(s)[0] for s in _as_list(clean.get("steps"))]
+        clean[key] = drop_adult_from_age_rule(clean.get(key))
+    clean["steps"] = [drop_adult_from_age_rule(s) for s in _as_list(clean.get("steps"))]
+
+    people = []
+    for p in _as_list(clean.get("people")):
+        if isinstance(p, dict) and _is_adult(p.get("who")):
+            p = dict(p)
+            pos = str(p.get("legal_position") or "")
+            kept = [
+                part for part in re.split(r"\s*[;.]\s*", pos)
+                if part and not _AGE_RULE.search(part)
+            ]
+            p["legal_position"] = "; ".join(kept) if kept else pos
+        elif isinstance(p, dict):
+            p = {k: drop_adult_from_age_rule(v) for k, v in p.items()}
+        else:
+            p = drop_adult_from_age_rule(p)
+        people.append(p)
+    clean["people"] = people
+    return clean
+
+
+# ---------------------------------------------------------------------------
+# A police complaint is an option, never an instruction (enforced in code)
+# ---------------------------------------------------------------------------
+_COMPLAINT = re.compile(r"(?:משטרה|תלונה|להתלונן|תלונת)")
+_ALREADY_OPTIONAL = re.compile(r"^\s*(?:אפשר|אפשרות|ניתן|כדאי לשקול|יש אפשרות|אם רוצים|אתם יכולים|את יכולה|אתה יכול)")
+_INFINITIVE = re.compile(r"^\s*ל[א-ת]{2,}")
+PARENTS_NOTE = "אם הנפגע או הנפגעת קטינים, בדרך כלל ההורים מחליטים על כך יחד איתם."
+
+
+# An obligation to go to the police, turned into the option it really is.
+_MUST_TO_MAY = {
+    "צריך": "יכול", "צריכה": "יכולה", "צריכים": "יכולים", "צריכות": "יכולות",
+    "חייב": "יכול", "חייבת": "יכולה", "חייבים": "יכולים", "חייבות": "יכולות",
+    "מומלץ": "אפשר", "יש": "אפשר", "עליך": "אפשר", "עליכם": "אפשר", "עליכן": "אפשר",
+}
+_MUST_COMPLAIN = re.compile(
+    r"(?<![א-ת])(" + "|".join(_MUST_TO_MAY) + r")\s+"
+    r"(ל(?:דווח|הגיש|התלונן|פנות|הזמין)[^.,;]{0,40}?(?:משטרה|תלונה))"
+)
+
+
+def soften_complaints(text):
+    """"צריך לדווח למשטרה" is an obligation the law does not impose — make it an option."""
+    if not isinstance(text, str):
+        return text
+    return _MUST_COMPLAIN.sub(lambda m: f"{_MUST_TO_MAY[m.group(1)]} {m.group(2)}", text)
+
+
+def fix_complaint_steps(steps: list, has_minor: bool) -> list:
+    """Turn "להגיש תלונה במשטרה" into "אפשר להגיש תלונה במשטרה", and add the
+    parents note when a minor is involved."""
+    out = []
+    for s in steps:
+        text = soften_complaints(str(s).strip())
+        if text and _COMPLAINT.search(text):
+            if _INFINITIVE.match(text) and not _ALREADY_OPTIONAL.match(text):
+                text = "אפשר " + text.lstrip()
+            if has_minor and PARENTS_NOTE not in text:
+                text = text.rstrip()
+                if not text.endswith((".", "!", "?")):
+                    text += "."
+                text += " " + PARENTS_NOTE
+        out.append(text)
+    return out
+
+
+def sanitize_answer(data: dict, has_minor: bool = False) -> dict:
+    """Remove every phone number from the model's text and rebuild who_to_contact."""
+    clean = fix_adult_ages(data)
+    for key in ("short_answer", "law_explanation", "uncertainty"):
+        clean[key] = strip_english(soften_complaints(strip_phones(clean.get(key))[0]))
+    steps = [strip_english(strip_phones(s)[0]) for s in _as_list(clean.get("steps"))]
+    clean["steps"] = fix_complaint_steps(steps, has_minor)
 
     people = []
     for p in _as_list(clean.get("people")):
         if isinstance(p, dict):
-            p = {k: strip_phones(v)[0] for k, v in p.items()}
+            p = {k: strip_english(strip_phones(v)[0]) for k, v in p.items()}
         else:
-            p = strip_phones(p)[0]
+            p = strip_english(strip_phones(p)[0])
         people.append(p)
     clean["people"] = people
 
-    contacts = []
-    for c in _as_list(clean.get("who_to_contact")):
-        if isinstance(c, dict):
-            c = dict(c)
-            for k in list(c):
-                c[k], removed = strip_phones(c[k])
-                if k == "how" and removed:
-                    c[k] = CONTACT_HOW_FALLBACK
-        else:
-            c = strip_phones(c)[0]
-        contacts.append(c)
-    clean["who_to_contact"] = contacts
+    clean["who_to_contact"] = fix_contacts(_as_list(clean.get("who_to_contact")))
     return clean
+
+
+# ---------------------------------------------------------------------------
+# Section references: the model must cite as [n], never as "סעיף X"
+# ---------------------------------------------------------------------------
+_DROP = "\x00"  # marks a reference to a section we did not provide
+_SECTION_REF = re.compile(
+    r"(?:סעיפים|סעיף|ס')\s*"
+    r"(\d+[א-ת]{0,3})"
+    r"(?:\s*\(\s*[^()]{1,8}\s*\))?"          # sub-clause, e.g. 378(א)
+    r"(?:\s+ל?(?:חוק|פקודת|תקנות)[^,.;:)\]]{0,40})?"  # "... לחוק העונשין"
+)
+_WRAPPED_DROP = re.compile(r"\(\s*(?:לפי|על[- ]פי|בהתאם ל|ראו|ראה)?\s*" + _DROP + r"\s*\)")
+_WRAPPED_CITE = re.compile(
+    r"\(\s*(?:לפי|על[- ]פי|בהתאם ל|ראו|ראה)?\s*((?:\[\d+\])+)\s*\)"
+)
+
+
+def _norm_section_number(value) -> str:
+    return re.sub(r"[\s\"'״׳]", "", str(value or "")).translate(_FINALS)
+
+
+def apply_section_refs(data: dict, sources: list):
+    """Turn any "סעיף X" the model wrote into [n], or drop it if we have no such source."""
+    by_num = {}
+    for s in sources:
+        by_num.setdefault(_norm_section_number(s["section_number"]), []).append(s)
+    used = set()
+
+    def fix_text(text: str) -> str:
+        if "סעיף" not in text and "ס'" not in text:
+            return text
+
+        def sub(m):
+            cands = by_num.get(_norm_section_number(m.group(1)), [])
+            if len(cands) > 1:
+                named = [c for c in cands if _short_law(c["law_title"]) in m.group(0)]
+                cands = named or cands
+            if not cands:
+                return _DROP
+            used.add(cands[0]["n"])
+            return f"[{cands[0]['n']}]"
+
+        out = _SECTION_REF.sub(sub, text)
+        out = _WRAPPED_DROP.sub("", out)
+        out = _WRAPPED_CITE.sub(r"\1", out)
+        out = re.sub(r"(?:לפי|על[- ]פי|בהתאם ל|ראו|ראה)\s*" + _DROP, "", out)
+        out = re.sub(r"\sב?" + _DROP, "", out)
+        out = out.replace(_DROP, "")
+        out = re.sub(r"\(\s*(?:לפי|על[- ]פי|בהתאם ל)?\s*\)", "", out)
+        out = re.sub(r"[ \t]+([,.;:!?)])", r"\1", out)
+        out = re.sub(r"[ \t]{2,}", " ", out)
+        return out.strip()
+
+    def walk(v):
+        if isinstance(v, str):
+            return fix_text(v)
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        return v
+
+    clean = {k: (v if k == "sources" else walk(v)) for k, v in data.items()}
+    return clean, used
+
+
+def _short_law(title: str) -> str:
+    return re.split(r",\s*(?:ה?תש|\d{4})", title)[0].strip()
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +658,9 @@ def clean_citations(text, valid: set):
         return "".join(f"[{n}]" for n in keep)
 
     out = _CITATION.sub(_sub, text)
+    # the model sometimes invents bracket tokens like "[verified]" or "[החוק בישראל]"
+    out = re.sub(r"\s*\[(?![\d\s,]*\])[^\[\]]{1,60}\]", "", out)
+    out = re.sub(r"(?<![א-ת])(?:לפי|על[- ]פי|בהתאם ל)\s*(?=[,.;:)]|$)", "", out)
     out = re.sub(r"[ \t]+([,.;:])", r"\1", out)
     out = re.sub(r"[ \t]{2,}", " ", out).strip()
     return out, used
@@ -341,6 +699,23 @@ def _as_list(value) -> list:
     return [value]
 
 
+_CITE_TOKEN = re.compile(r"\[(\d+)\]")
+
+
+def esc_cited(value, by_n: dict) -> str:
+    """Escape model text and turn every [n] into a link to that source."""
+    out = esc(value)
+
+    def _sub(m):
+        s = by_n.get(int(m.group(1)))
+        if not s:
+            return m.group(0)
+        url = html.escape(s["url"], quote=True)
+        return f'<a class="gm-cite" href="{url}" target="_blank" rel="noopener">[{m.group(1)}]</a>'
+
+    return _CITE_TOKEN.sub(_sub, out)
+
+
 def render_sources(sources: list, used: set, status: str) -> None:
     shown = [s for s in sources if s["n"] in used] or sources
     if not shown:
@@ -367,28 +742,31 @@ def render_sources(sources: list, used: set, status: str) -> None:
 
 
 def render_answer(data: dict, sources: list, used: set, status: str) -> None:
+    by_n = {s["n"]: s for s in sources}
+
     short = data.get("short_answer")
     if short:
-        box("gm-short", esc(short), "בשורה אחת")
+        box("gm-short", esc_cited(short, by_n), "בשורה אחת")
 
     explanation = data.get("law_explanation")
     people_items = []
     for p in _as_list(data.get("people")):
         if isinstance(p, dict):
-            who, pos = esc(p.get("who")), esc(p.get("legal_position"))
+            who = esc_cited(p.get("who"), by_n)
+            pos = esc_cited(p.get("legal_position"), by_n)
             if who or pos:
                 people_items.append(f"<li><b>{who}</b>{' — ' + pos if pos else ''}</li>")
         elif str(p).strip():
-            people_items.append(f"<li>{esc(p)}</li>")
+            people_items.append(f"<li>{esc_cited(p, by_n)}</li>")
     if explanation or people_items:
-        body = f"<p>{esc(explanation)}</p>" if explanation else ""
+        body = f"<p>{esc_cited(explanation, by_n)}</p>" if explanation else ""
         if people_items:
             body += f"<ul>{''.join(people_items)}</ul>"
         box("gm-section", body, "מה החוק אומר")
 
     steps = [s for s in _as_list(data.get("steps")) if str(s).strip()]
     if steps:
-        lis = "".join(f"<li>{esc(s)}</li>" for s in steps)
+        lis = "".join(f"<li>{esc_cited(s, by_n)}</li>" for s in steps)
         box("gm-section", f"<ol>{lis}</ol>", "מה אפשר לעשות")
 
     contacts = _as_list(data.get("who_to_contact"))
@@ -396,7 +774,7 @@ def render_answer(data: dict, sources: list, used: set, status: str) -> None:
         lis = []
         for c in contacts:
             if isinstance(c, dict):
-                name, how, why = esc(c.get("name")), esc(c.get("how")), esc(c.get("why"))
+                name, how, why = esc(c.get("name")), esc(c.get("how")), esc_cited(c.get("why"), by_n)
                 line = f'<span class="gm-contact-name">{name}</span>'
                 if how:
                     line += f" — {how}"
@@ -411,7 +789,7 @@ def render_answer(data: dict, sources: list, used: set, status: str) -> None:
 
     uncertainty = data.get("uncertainty")
     if isinstance(uncertainty, str) and uncertainty.strip():
-        box("gm-uncertain", esc(uncertainty), "מה לא בטוח")
+        box("gm-uncertain", esc_cited(uncertainty, by_n), "מה לא בטוח")
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +838,7 @@ def connectivity_check() -> None:
 # ---------------------------------------------------------------------------
 st.markdown('<h1 class="gm-title">⚖️ ג\'מי משפט</h1>', unsafe_allow_html=True)
 st.markdown('<p class="gm-sub">מידע משפטי כללי בעברית פשוטה</p>', unsafe_allow_html=True)
-box("gm-beta", esc("🧪 גרסת בדיקה — עדיין אין מקורות מאומתים. אל תסתמכו על התשובות."))
+box("gm-beta", esc(T.BETA_BANNER))
 box(
     "gm-disclaimer",
     esc("ג'מי משפט נותן מידע משפטי כללי בלבד, והוא לא עורך דין. רק עורך דין מוסמך רשאי לתת ייעוץ משפטי."),
@@ -487,12 +865,7 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
         if is_emergency:
             render_emergency(flags)  # shown first, even if Groq fails later
 
-        try:
-            has_key = bool(st.secrets.get("GROQ_API_KEY"))
-        except Exception:
-            has_key = False
-
-        if not has_key:
+        if not llm_have_key():
             st.error("חסר מפתח הגישה לשירות התשובות (GROQ_API_KEY). יש להוסיף אותו בהגדרות ה-Secrets של האפליקציה.")
         else:
             raw = None
@@ -501,7 +874,13 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             sources = retrieval["sources"]
             try:
                 with st.spinner("✍️ כותב תשובה..."):
-                    raw = ask_groq(q, is_emergency, T.PROMPT_VERSION, W.format_sources_for_prompt(sources))
+                    raw = ask_groq(
+                        q,
+                        is_emergency,
+                        T.PROMPT_VERSION,
+                        W.format_sources_for_prompt(sources),
+                        W.format_people_for_prompt(retrieval["plan"].get("people", [])),
+                    )
             except RateLimited:
                 st.warning("המכסה החינמית התמלאה לרגע. נסו שוב בעוד דקה.")
             except Exception:
@@ -511,8 +890,15 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
                 data = parse_answer(raw)
                 valid = {s["n"] for s in sources}
                 if data is not None:
-                    data, used = apply_citations(data, valid)
-                    render_answer(sanitize_answer(data), sources, used, retrieval["status"])
+                    data, used = apply_section_refs(data, sources)
+                    data, cited = apply_citations(data, valid)
+                    has_minor = any(
+                        p.get("age_group") in ("minor", "unknown")
+                        for p in retrieval["plan"].get("people", [])
+                    )
+                    render_answer(
+                        sanitize_answer(data, has_minor), sources, used | cited, retrieval["status"]
+                    )
                 elif raw.strip():
                     text, used = clean_citations(strip_phones(raw)[0], valid)
                     box("gm-raw", esc(text))

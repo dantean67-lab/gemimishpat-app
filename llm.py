@@ -1,6 +1,6 @@
-"""Small Groq helper shared by the planner and the answer step."""
+"""Small Groq helper shared by the planner, the reranker and the answer step."""
 
-import streamlit as st
+import os
 
 
 class RateLimited(Exception):
@@ -9,6 +9,37 @@ class RateLimited(Exception):
 
 class GroqFailed(Exception):
     pass
+
+
+class MissingKey(GroqFailed):
+    pass
+
+
+def api_key() -> str:
+    """Groq key from Streamlit secrets, falling back to the environment.
+
+    The value is never printed or logged.
+    """
+    try:
+        import streamlit as st
+
+        key = st.secrets.get("GROQ_API_KEY")
+        if key:
+            return str(key)
+    except Exception:
+        pass
+    key = os.environ.get("GROQ_API_KEY")
+    if key:
+        return str(key)
+    raise MissingKey()
+
+
+def have_key() -> bool:
+    try:
+        api_key()
+        return True
+    except MissingKey:
+        return False
 
 
 def chat_json(model: str, messages: list, params: dict) -> str:
@@ -20,7 +51,7 @@ def chat_json(model: str, messages: list, params: dict) -> str:
     import groq as groq_lib
     from groq import Groq
 
-    client = Groq(api_key=st.secrets["GROQ_API_KEY"], max_retries=0, timeout=60)
+    client = Groq(api_key=api_key(), max_retries=0, timeout=60)
     params = dict(params)
     for _ in range(len(params) + 1):
         try:

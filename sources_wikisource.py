@@ -29,9 +29,12 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 PLANNER_MODEL = "openai/gpt-oss-20b"
-PLANNER_VERSION = "1"
+PLANNER_VERSION = "2.5d"
 
 MAX_LAWS = 3
+MAX_KEYWORDS = 8
+MAX_PER_KEYWORD = 3
+MAX_CANDIDATES = 20
 MAX_SECTIONS = 6
 SECTION_CHARS = 700
 TOTAL_CHARS = 4000
@@ -58,10 +61,15 @@ def _api_get(params: dict) -> dict:
 # ---------------------------------------------------------------------------
 # a) Query planning (small model)
 # ---------------------------------------------------------------------------
-PLANNER_PROMPT = """You plan a search in the Israeli law book (Hebrew Wikisource) for a user's legal question.
-Return ONLY JSON: {"law_titles": [...], "keywords": [...]}
-- law_titles: up to 3 Israeli laws likely to apply, in Hebrew, short title without year (e.g. "חוק העונשין", "חוק עבודת הנוער").
-- keywords: 3 to 6 Hebrew legal terms, in basic form, as they would appear in the law text (e.g. for "דחף ובעט": "תקיפה", "הגנה עצמית", "אחריות פלילית")."""
+PLANNER_PROMPT = """Plan a search in the Israeli law book for a legal question. Return ONLY JSON:
+{"law_titles": [...], "keywords": [...], "people": [{"who": "...", "age_group": "adult|minor|unknown"}]}
+- law_titles: up to 3 real Israeli laws likely to apply, Hebrew short title without year ("חוק העונשין", "חוק עבודת הנוער"). Omit any law you are not sure exists.
+- keywords: up to 8 Hebrew terms as they appear IN THE LAW, never the story's own words. Name the legal concept first (דחף ובעט -> תקיפה; משך וזרק ילד -> תקיפה, הגנה על אדם אחר; עבודה של בן 15 -> העסקת נוער, שעות עבודה), then give each concept twice: noun and verb/participle.
+  Good pairs: "תקיפה","תוקף" | "העסקה","מעסיק" | "הגנה עצמית","מתגונן" | "אחריות פלילית","אחראי".
+- people: everyone the story mentions. Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint."""
+
+AGE_GROUPS = ("adult", "minor", "unknown")
+
 
 _STOPWORDS = set(
     "של את על עם אם או גם כי מה מי זה זו זאת הוא היא הם הן אני אנחנו אתה את אתם לא כן יש אין "
@@ -76,7 +84,21 @@ def _fallback_plan(question: str) -> dict:
         if w not in seen:
             seen.add(w)
             keywords.append(w)
-    return {"law_titles": [], "keywords": keywords[:6]}
+    return {"law_titles": [], "keywords": keywords[:MAX_KEYWORDS], "people": []}
+
+
+def _parse_people(raw_people) -> list:
+    people = []
+    for p in raw_people if isinstance(raw_people, list) else []:
+        if isinstance(p, dict):
+            who = str(p.get("who", "")).strip()
+            age = str(p.get("age_group", "")).strip().lower()
+        else:
+            who, age = str(p).strip(), ""
+        if not who:
+            continue
+        people.append({"who": who, "age_group": age if age in AGE_GROUPS else "unknown"})
+    return people[:8]
 
 
 @st.cache_data(ttl=DAY, show_spinner=False)
@@ -87,23 +109,45 @@ def _plan_cached(question: str, version: str) -> dict:
         {
             "temperature": 0,
             "reasoning_effort": "low",
-            "max_completion_tokens": 400,
+            "max_completion_tokens": 1500,
             "response_format": {"type": "json_object"},
         },
     )
     data = json.loads(raw)
     titles = [str(t).strip() for t in data.get("law_titles", []) if str(t).strip()][:3]
-    keywords = [str(k).strip() for k in data.get("keywords", []) if str(k).strip()][:6]
+    keywords, seen = [], set()
+    for k in data.get("keywords", []):
+        k = str(k).strip()
+        if k and k.lower() not in seen:
+            seen.add(k.lower())
+            keywords.append(k)
+    keywords = keywords[:MAX_KEYWORDS]
     if not keywords:
         raise ValueError("planner returned no keywords")
-    return {"law_titles": titles, "keywords": keywords}
+    return {"law_titles": titles, "keywords": keywords, "people": _parse_people(data.get("people"))}
+
+
+LAST_PLAN_ERROR = None  # set when the planner failed, so a test run can see why
 
 
 def plan_query(question: str) -> dict:
+    global LAST_PLAN_ERROR
     try:
-        return _plan_cached(question, PLANNER_VERSION)
-    except Exception:
+        plan = _plan_cached(question, PLANNER_VERSION)
+        LAST_PLAN_ERROR = None
+        return plan
+    except Exception as e:
+        LAST_PLAN_ERROR = f"{type(e).__name__}: {e}"
         return _fallback_plan(question)
+
+
+def format_people_for_prompt(people: list) -> str:
+    if not people:
+        return "PEOPLE: not identified."
+    lines = ["PEOPLE (age_group comes from the story; only \"minor\" or \"unknown\" may be treated as possibly under 12):"]
+    for p in people:
+        lines.append(f"- {p['who']}: {p['age_group']}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -147,14 +191,18 @@ def search_laws(keywords: tuple) -> list:
     if not keywords:
         return []
     queries = [
-        " ".join(keywords),  # all terms (most relevant)
+        " ".join(keywords[:4]),  # first terms together (most relevant)
         " OR ".join(f'"{k}"' if " " in k else k for k in keywords),  # fallback: any term
     ]
-    for q in queries:
+    for i, q in enumerate(queries):
         data = _api_get(
             {"action": "query", "list": "search", "srnamespace": 0, "srlimit": 10, "srsearch": q}
         )
         titles = [h["title"] for h in data.get("query", {}).get("search", []) if _is_law_title(h["title"])]
+        if i:
+            # The "any term" fallback matches almost anything, so keep main laws only:
+            # a stray regulation (aviation, ports…) must not become one of our 3 laws.
+            titles = [t for t in titles if not t.startswith("תקנות")]
         if titles:
             return titles
     return []
@@ -303,21 +351,22 @@ def _keyword_stems(keyword: str) -> list:
     return [_stem(w) for w in re.findall(r"[א-ת0-9]+", _norm(keyword))]
 
 
-def score_section(section: dict, keyword_stems: list):
-    """Return (score, set of keyword indexes fully matched by this section)."""
+def score_section(section: dict, keyword_stems: list) -> list:
+    """Return one score per keyword for this section."""
     text_vars = _token_variants(section["text"])
     title_vars = _token_variants(section["section_title"])
-    score, full = 0.0, set()
-    for i, stems in enumerate(keyword_stems):
+    # mild preference for focused sections over very long ones (e.g. definitions)
+    length_penalty = 1 + len(section["text"]) / 4000
+    scores = []
+    for stems in keyword_stems:
         if not stems:
+            scores.append(0.0)
             continue
         in_text = sum(s in text_vars or s in title_vars for s in stems) / len(stems)
         in_title = sum(s in title_vars for s in stems) / len(stems)
-        if in_text == 1:
-            full.add(i)
-        score += (1.0 if in_text == 1 else in_text * 0.5) + in_title
-    # mild preference for focused sections over very long ones (e.g. definitions)
-    return score / (1 + len(section["text"]) / 4000), full
+        base = (1.0 if in_text == 1 else in_text * 0.5) + in_title
+        scores.append(base / length_penalty)
+    return scores
 
 
 def _trim(text: str, limit: int) -> str:
@@ -327,48 +376,134 @@ def _trim(text: str, limit: int) -> str:
     return cut + " …"
 
 
-def select_sections(laws: list, keywords: list) -> list:
+def _is_regulation(law_title: str) -> bool:
+    return law_title.startswith("תקנות")
+
+
+def collect_candidates(laws: list, keywords: list) -> list:
+    """Up to MAX_CANDIDATES sections: at most 3 per keyword, best first,
+    a main law before its regulations."""
     keyword_stems = [_keyword_stems(k) for k in keywords]
     scored = []
     for law in laws:
         for sec in fetch_law_sections(law):
-            if len(sec["text"]) < 20:  # repealed / empty
+            if len(sec["text"]) < 20 or not sec["section_label"]:  # repealed / empty / unlabelled
                 continue
-            s, full = score_section(sec, keyword_stems)
-            if s >= 0.5:
-                scored.append((s, full, sec))
-    scored.sort(key=lambda x: x[0], reverse=True)
+            scores = score_section(sec, keyword_stems)
+            if max(scores, default=0.0) > 0:
+                scored.append((sec, scores, sum(scores)))
 
-    # Round-robin: each keyword first gets its best fully-matching section,
-    # so one keyword cannot crowd out the others; then fill by overall score.
-    picked, used = [], set()
+    picked, seen = [], set()
+
+    def take(entry):
+        key = (entry[0]["law_title"], entry[0]["section_label"])
+        if key in seen:
+            return False
+        seen.add(key)
+        picked.append(entry)
+        return True
+
+    # Round-robin over keywords, so one keyword cannot crowd out the others.
     for k in range(len(keyword_stems)):
-        if len(picked) >= MAX_SECTIONS:
-            break
-        for idx, (_, full, _sec) in enumerate(scored):
-            if idx not in used and k in full:
-                used.add(idx)
-                picked.append(idx)
+        ranked = sorted((e for e in scored if e[1][k] >= 0.5), key=lambda e: e[1][k], reverse=True)
+        taken = 0
+        for entry in ranked:
+            if taken >= MAX_PER_KEYWORD or len(picked) >= MAX_CANDIDATES:
                 break
-    for idx in range(len(scored)):
-        if len(picked) >= MAX_SECTIONS:
+            if take(entry):
+                taken += 1
+    # Fill any remaining room with the best overall sections.
+    for entry in sorted(scored, key=lambda e: e[2], reverse=True):
+        if len(picked) >= MAX_CANDIDATES:
             break
-        if idx not in used:
-            used.add(idx)
-            picked.append(idx)
-    picked.sort()  # present in score order
+        take(entry)
 
+    picked.sort(key=lambda e: (_is_regulation(e[0]["law_title"]), -e[2]))
+    return [{**sec, "_score": total} for sec, _scores, total in picked]
+
+
+# ---------------------------------------------------------------------------
+# f) Rerank the candidates with the small model (titles only, no section text)
+# ---------------------------------------------------------------------------
+RERANK_PROMPT = """You rank sections of Israeli law by how relevant they are to a user's legal question.
+You get the question and a numbered list of candidate sections, as "id: law title — section number: section title".
+Pick the %d most relevant ids, most relevant first.
+- Prefer the general section that defines the offence, the right or the rule the question is about, over procedural, administrative or penalty-only sections.
+- A section about a special kind of victim or offender (שוטר, סוהר, עובד ציבור, זקן, חסר ישע) is relevant ONLY if the question really involves such a person. Otherwise pick the plain version of the offence.
+- A defence or exemption the question raises (e.g. הגנה עצמית) is highly relevant; keep it.
+Return ONLY JSON: {"ids": [3, 7, 1, ...]} with ids from the list.""" % MAX_SECTIONS
+
+
+def candidate_label(sec: dict) -> str:
+    label = f"{sec['law_title']} — {sec['section_label']}"
+    if sec["section_title"]:
+        label += f": {sec['section_title']}"
+    return label
+
+
+@st.cache_data(ttl=DAY, show_spinner=False)
+def _rerank_cached(question: str, labels: tuple, version: str) -> list:
+    listing = "\n".join(f"{i}: {lab}" for i, lab in enumerate(labels, 1))
+    raw = llm.chat_json(
+        PLANNER_MODEL,
+        [
+            {"role": "system", "content": RERANK_PROMPT},
+            {"role": "user", "content": f"question: {question}\n\ncandidates:\n{listing}"},
+        ],
+        {
+            "temperature": 0,
+            "reasoning_effort": "low",
+            "max_completion_tokens": 1200,
+            "response_format": {"type": "json_object"},
+        },
+    )
+    data = json.loads(raw)
+    ids, seen = [], set()
+    for v in data.get("ids", []):
+        try:
+            i = int(v)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= i <= len(labels) and i not in seen:
+            seen.add(i)
+            ids.append(i)
+    if not ids:
+        raise ValueError("reranker returned no ids")
+    return ids[:MAX_SECTIONS]
+
+
+def rerank_candidates(question: str, candidates: list) -> list:
+    """Return the chosen sections, most relevant first. Falls back to the score order."""
+    if len(candidates) <= MAX_SECTIONS:
+        return candidates
+    try:
+        ids = _rerank_cached(question, tuple(candidate_label(c) for c in candidates), PLANNER_VERSION)
+        return [candidates[i - 1] for i in ids]
+    except Exception:
+        return sorted(candidates, key=lambda c: c["_score"], reverse=True)[:MAX_SECTIONS]
+
+
+def budget_sections(sections: list) -> list:
+    """Apply the per-section and total character limits and number the sources."""
     chosen, total = [], 0
-    for sec in (scored[i][2] for i in picked):
+    for sec in sections[:MAX_SECTIONS]:
         remaining = TOTAL_CHARS - total
         if remaining < 150:
             break
         text = _trim(sec["text"], min(SECTION_CHARS, remaining))
-        chosen.append({**sec, "text": text})
+        clean = {k: v for k, v in sec.items() if k != "_score"}
+        chosen.append({**clean, "text": text})
         total += len(text)
     for i, sec in enumerate(chosen, 1):
         sec["n"] = i
     return chosen
+
+
+def select_sections(question: str, laws: list, keywords: list) -> list:
+    candidates = collect_candidates(laws, keywords)
+    if not candidates:
+        return []
+    return budget_sections(rerank_candidates(question, candidates))
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +532,7 @@ def retrieve(question: str) -> dict:
         laws = find_laws(plan["law_titles"], plan["keywords"])
         if not laws:
             return {"status": "none", "sources": [], "plan": plan, "laws": []}
-        sources = select_sections(laws, plan["keywords"])
+        sources = select_sections(question, laws, plan["keywords"])
         return {"status": "ok" if sources else "none", "sources": sources, "plan": plan, "laws": laws}
     except Exception:
         return {"status": "error", "sources": [], "plan": plan, "laws": []}
