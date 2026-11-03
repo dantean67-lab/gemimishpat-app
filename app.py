@@ -159,8 +159,11 @@ OPTIONAL_PARAMS = {
 
 
 @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
-def ask_groq(normalized_question: str, is_emergency: bool) -> str:
-    """Return the model's raw text. Errors raise (and are therefore not cached)."""
+def ask_groq(normalized_question: str, is_emergency: bool, prompt_version: str) -> str:
+    """Return the model's raw text. Errors raise (and are therefore not cached).
+
+    prompt_version is part of the cache key so old answers are dropped when the prompt changes.
+    """
     from groq import Groq
     import groq as groq_lib
 
@@ -225,6 +228,87 @@ def parse_answer(raw: str):
     return data if isinstance(data, dict) else None
 
 
+# ---------------------------------------------------------------------------
+# Phone-number filter (enforced in code, not only in the prompt)
+# ---------------------------------------------------------------------------
+# 7+ digits with optional single dashes/spaces between them, e.g. 1-700-0-0000, 03-1234567.
+_LONG_NUMBER = re.compile(r"(?<![\d*])\d(?:[ \-\u2010-\u2013]?\d){6,}(?!\d)")
+# Star numbers, e.g. *2930
+_STAR_NUMBER = re.compile(r"\*\s?\d{3,5}(?!\d)")
+CONTACT_HOW_FALLBACK = "דרך האתר הרשמי של הגוף"
+
+
+def _looks_like_phone(match_text: str) -> bool:
+    digits = re.sub(r"\D", "", match_text)
+    if digits in T.ALLOWED_PHONES:
+        return False
+    if match_text.startswith("*"):
+        return True
+    groups = re.split(r"[ \-\u2010-\u2013]", match_text)
+    if len(groups) == 1 or re.search(r"[\-\u2010-\u2013]", match_text):
+        return True
+    # Space-separated only: treat as a phone only if it starts like one (0x / 1-700 style),
+    # so a run of separate numbers like "15 8 2026" is left alone.
+    return groups[0].startswith("0") or (groups[0] == "1" and len(groups) > 1 and groups[1][:1] in "5789")
+
+
+def strip_phones(text):
+    """Return (clean_text, removed_anything) for one string."""
+    if not isinstance(text, str):
+        return text, False
+    removed = False
+
+    def _sub(m):
+        nonlocal removed
+        if _looks_like_phone(m.group(0)):
+            removed = True
+            return ""
+        return m.group(0)
+
+    out = _STAR_NUMBER.sub(_sub, text)
+    out = _LONG_NUMBER.sub(_sub, out)
+    if removed:
+        out = re.sub(r"\(\s*\)", "", out)
+        # dangling Hebrew prefix left behind, e.g. "התקשרו ל-" or "או"
+        out = re.sub(r"(?<![\u05d0-\u05ea])[לבו]-(?=\s|[,.;:]|$)", "", out)
+        out = re.sub(r"(?<![\u05d0-\u05ea])או\s*(?=[,.;:]|$)", "", out)
+        out = re.sub(r"[ \t]{2,}", " ", out)
+        out = re.sub(r"\s+([,.;:!?)])", r"\1", out)
+        out = re.sub(r"[:\-–—]\s*([,.;]|$)", r"\1", out).strip()
+    return out, removed
+
+
+def sanitize_answer(data: dict) -> dict:
+    """Remove phone numbers that are not on the allowed list from every text field."""
+    clean = dict(data)
+    for key in ("short_answer", "law_explanation", "uncertainty"):
+        clean[key] = strip_phones(clean.get(key))[0]
+    clean["steps"] = [strip_phones(s)[0] for s in _as_list(clean.get("steps"))]
+
+    people = []
+    for p in _as_list(clean.get("people")):
+        if isinstance(p, dict):
+            p = {k: strip_phones(v)[0] for k, v in p.items()}
+        else:
+            p = strip_phones(p)[0]
+        people.append(p)
+    clean["people"] = people
+
+    contacts = []
+    for c in _as_list(clean.get("who_to_contact")):
+        if isinstance(c, dict):
+            c = dict(c)
+            for k in list(c):
+                c[k], removed = strip_phones(c[k])
+                if k == "how" and removed:
+                    c[k] = CONTACT_HOW_FALLBACK
+        else:
+            c = strip_phones(c)[0]
+        contacts.append(c)
+    clean["who_to_contact"] = contacts
+    return clean
+
+
 def _as_list(value) -> list:
     if isinstance(value, list):
         return value
@@ -239,8 +323,19 @@ def render_answer(data: dict) -> None:
         box("gm-short", esc(short), "בשורה אחת")
 
     explanation = data.get("law_explanation")
-    if explanation:
-        box("gm-section", esc(explanation), "מה החוק אומר")
+    people_items = []
+    for p in _as_list(data.get("people")):
+        if isinstance(p, dict):
+            who, pos = esc(p.get("who")), esc(p.get("legal_position"))
+            if who or pos:
+                people_items.append(f"<li><b>{who}</b>{' — ' + pos if pos else ''}</li>")
+        elif str(p).strip():
+            people_items.append(f"<li>{esc(p)}</li>")
+    if explanation or people_items:
+        body = f"<p>{esc(explanation)}</p>" if explanation else ""
+        if people_items:
+            body += f"<ul>{''.join(people_items)}</ul>"
+        box("gm-section", body, "מה החוק אומר")
 
     steps = [s for s in _as_list(data.get("steps")) if str(s).strip()]
     if steps:
@@ -354,7 +449,7 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             raw = None
             try:
                 with st.spinner("ג'מי משפט חושב..."):
-                    raw = ask_groq(q, is_emergency)
+                    raw = ask_groq(q, is_emergency, T.PROMPT_VERSION)
             except RateLimited:
                 st.warning("המכסה החינמית התמלאה לרגע. נסו שוב בעוד דקה.")
             except Exception:
@@ -363,9 +458,9 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             if raw is not None:
                 data = parse_answer(raw)
                 if data is not None:
-                    render_answer(data)
+                    render_answer(sanitize_answer(data))
                 elif raw.strip():
-                    box("gm-raw", esc(raw))
+                    box("gm-raw", esc(strip_phones(raw)[0]))
                 else:
                     st.error("התקבלה תשובה ריקה. נסו שוב בעוד רגע.")
                 box("gm-final", esc(FINAL_NOTE))
