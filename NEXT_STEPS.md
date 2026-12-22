@@ -64,8 +64,8 @@ Requests, when nothing is retried: **4** (1 on gpt-oss-120b, 3 on gpt-oss-20b).
 | gpt-oss-20b | Section check | 1,450–1,780 | 310–580 | measured with `low`; now `medium`, cap 1,200 |
 | gpt-oss-120b | Answer | 2,160–3,750 | 570–2,600 | measured on earlier 3.5 versions; the prompt should now be smaller |
 
-- **gpt-oss-20b:** about 4,900–5,100 tokens a question in the two runs with all three calls measured. Expect more with `medium`.
-- **gpt-oss-120b:** 3,300–5,900 tokens in the six runs. The current version is unmeasured; the reply cap is 2,600.
+- **gpt-oss-20b:** about 5,050–5,360 tokens a question in the two runs with all three calls measured. Expect more with `medium`.
+- **gpt-oss-120b:** 3,400–5,900 tokens in the six runs. The current version is unmeasured; the reply cap is 2,600.
 - An answer with English words in it triggers a second gpt-oss-120b request. Failed small-model calls are retried once.
 
 ## Groq limits observed (free tier, `on_demand`)
