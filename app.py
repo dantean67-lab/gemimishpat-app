@@ -1,4 +1,4 @@
-"""Gemi Mishpat (ג'מי משפט) — Stage 1: app shell, safety layer, structured Groq answer."""
+"""Gemi Mishpat (ג'מי משפט) — app shell, safety layer, structured Groq answer."""
 
 import html
 import json
@@ -8,8 +8,9 @@ import requests
 import streamlit as st
 
 import config_texts as T
+import postprocess as P
 import sources_wikisource as W
-from llm import RateLimited, chat_json
+from llm import RateLimited, chat_json, retry_once
 from llm import have_key as llm_have_key
 
 st.set_page_config(page_title="ג'מי משפט", page_icon="⚖️", layout="centered")
@@ -20,7 +21,6 @@ USER_AGENT = (
     "GemiMishpat/0.1 (https://gemimishpat.streamlit.app; "
     "https://github.com/dantean67-lab/gemimishpat-app)"
 )
-KOLZCHUT_TEST_URL = "https://www.kolzchut.org.il/he/הגשת_בקשה_לסיוע_המשפטי_ממשרד_המשפטים"
 WIKISOURCE_API = "https://he.wikisource.org/w/api.php"
 
 # ---------------------------------------------------------------------------
@@ -153,8 +153,8 @@ def render_emergency(flags: dict) -> None:
 # ---------------------------------------------------------------------------
 ANSWER_PARAMS = {
     "temperature": 0.2,
-    "reasoning_effort": "low",
-    "max_completion_tokens": 1800,
+    "reasoning_effort": "medium",  # "low" ignores exceptions in the law
+    "max_completion_tokens": 3500,
     "response_format": {"type": "json_object"},
 }
 
@@ -182,7 +182,7 @@ def ask_groq(
         {"role": "system", "content": T.SYSTEM_PROMPT},
         {"role": "user", "content": user_msg},
     ]
-    raw = chat_json(MODEL, messages, ANSWER_PARAMS)
+    raw = retry_once(lambda: chat_json(MODEL, messages, ANSWER_PARAMS))
     if english_words(raw):
         # The model occasionally drops an English word mid-sentence. Ask once more.
         retry = messages + [
@@ -237,6 +237,7 @@ def strip_english(text):
 # Rendering the answer
 # ---------------------------------------------------------------------------
 NO_SOURCES_TEXT = "לא נמצאו סעיפי חוק רלוונטיים. התשובה כללית בלבד."
+NO_CITED_TEXT = "התשובה לא נשענת על סעיף מסוים."
 ATTRIBUTION = "נוסח החוקים: ספר החוקים הפתוח בוויקיטקסט (CC BY-SA). ייתכן שהנוסח שם אינו מעודכן לגמרי."
 FINAL_NOTE = (
     "⚖️ זה מידע כללי, לא ייעוץ משפטי. במקרה אמיתי כדאי להתייעץ עם עורך דין. "
@@ -356,7 +357,7 @@ _DIRECTORY = [
 ]
 
 
-def match_contact(name: str):
+def match_contact(name: str, employment: bool = False):
     """Return the directory entry whose keywords appear in this body's name.
 
     An entry's "exclude" words block the match, so a different body with a similar
@@ -365,6 +366,8 @@ def match_contact(name: str):
     norm = _norm_contact(name)
     if not norm:
         return None
+    if employment and P.is_old_labour_name(name):
+        return next(e for e in _DIRECTORY if e["label"] == T.LABOUR_BODY)
     for entry in _DIRECTORY:
         if any(k and k in norm for k in entry["norm_exclude"]):
             continue
@@ -373,9 +376,10 @@ def match_contact(name: str):
     return None
 
 
-def fix_contacts(raw_contacts: list) -> list:
-    """Build who_to_contact: a known body gets its own number, anything else no number."""
-    out = []
+def fix_contacts(raw_contacts: list, employment: bool = False) -> list:
+    """Build who_to_contact: a known body gets its own number and link from the
+    directory, anything else gets neither. A body named twice is listed once."""
+    out, listed = [], {}
     for c in raw_contacts:
         if not isinstance(c, dict):
             text = strip_phones(c)[0]
@@ -383,10 +387,20 @@ def fix_contacts(raw_contacts: list) -> list:
                 out.append({"name": str(text).strip(), "how": "", "why": ""})
             continue
         name = str(c.get("name", "")).strip()
-        entry = match_contact(name)  # matched on the model's raw name, before stripping
+        entry = match_contact(name, employment)  # matched on the model's raw name, before stripping
         why = strip_phones(c.get("why", ""))[0]
         if entry:
-            out.append({"name": entry["label"], "how": f"בטלפון {entry['phone']}", "why": why})
+            known = listed.get(entry["label"])
+            if known:
+                known["why"] = known["why"] or why
+                continue
+            phone, link = entry.get("phone"), entry.get("link")
+            how = f"בטלפון {phone}" if phone else "" if link else T.CONTACT_HOW_FALLBACK
+            contact = {"name": entry["label"], "how": how, "why": why}
+            if link:
+                contact["link"] = link
+            listed[entry["label"]] = contact
+            out.append(contact)
             continue
         how, removed = strip_phones(c.get("how", ""))
         how = str(how).strip()
@@ -549,8 +563,11 @@ def fix_complaint_steps(steps: list, has_minor: bool) -> list:
     return out
 
 
-def sanitize_answer(data: dict, has_minor: bool = False) -> dict:
-    """Remove every phone number from the model's text and rebuild who_to_contact."""
+def sanitize_answer(data: dict, has_minor: bool = False, employment: bool = False) -> dict:
+    """Remove every phone number and web address from the model's text and rebuild who_to_contact."""
+    data = P.strip_urls({**data, "uncertainty": P.as_text(data.get("uncertainty"))})
+    if employment:
+        data = P.update_labour_names(data)
     clean = fix_adult_ages(data)
     for key in ("short_answer", "law_explanation", "uncertainty"):
         clean[key] = strip_english(soften_complaints(strip_phones(clean.get(key))[0]))
@@ -566,7 +583,7 @@ def sanitize_answer(data: dict, has_minor: bool = False) -> dict:
         people.append(p)
     clean["people"] = people
 
-    clean["who_to_contact"] = fix_contacts(_as_list(clean.get("who_to_contact")))
+    clean["who_to_contact"] = fix_contacts(_as_list(clean.get("who_to_contact")), employment)
     return clean
 
 
@@ -579,6 +596,10 @@ _SECTION_REF = re.compile(
     r"(\d+[א-ת]{0,3})"
     r"(?:\s*\(\s*[^()]{1,8}\s*\))?"          # sub-clause, e.g. 378(א)
     r"(?:\s+ל?(?:חוק|פקודת|תקנות)[^,.;:)\]]{0,40})?"  # "... לחוק העונשין"
+)
+# A sub-clause with no section number, e.g. "לפי סעיף (ב)(1) של החוק": means nothing to the reader.
+_BARE_CLAUSE = re.compile(
+    r",?\s*(?:לפי |על[- ]פי )?ב?סעיף(?: קטן)?\s*(?:\(\s*[^()]{1,4}\s*\)\s*)+(?:(?:של|ל)\s?ה?חוק)?"
 )
 _WRAPPED_DROP = re.compile(r"\(\s*(?:לפי|על[- ]פי|בהתאם ל|ראו|ראה)?\s*" + _DROP + r"\s*\)")
 _WRAPPED_CITE = re.compile(
@@ -611,7 +632,7 @@ def apply_section_refs(data: dict, sources: list):
             used.add(cands[0]["n"])
             return f"[{cands[0]['n']}]"
 
-        out = _SECTION_REF.sub(sub, text)
+        out = _BARE_CLAUSE.sub(" ", _SECTION_REF.sub(sub, text))
         out = _WRAPPED_DROP.sub("", out)
         out = _WRAPPED_CITE.sub(r"\1", out)
         out = re.sub(r"(?:לפי|על[- ]פי|בהתאם ל|ראו|ראה)\s*" + _DROP, "", out)
@@ -691,6 +712,30 @@ def apply_citations(data: dict, valid: set):
     return clean, used
 
 
+def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False) -> tuple:
+    """Every code step between the model's JSON and the page.
+
+    Returns (data, cited sources, uncited sources, Kol Zchut search words).
+    """
+    sources, plan = retrieval["sources"], retrieval["plan"]
+    data, _ = apply_section_refs(data, sources)
+    data, _ = apply_citations(data, {s["n"] for s in sources})
+    has_minor = any(p.get("age_group") in ("minor", "unknown") for p in plan.get("people", []))
+    data = sanitize_answer(data, has_minor, P.is_employment(plan, sources))
+
+    # A refusal, an off-topic question or a self-harm message gets no legal extras.
+    words = []
+    if not self_harm and (P.as_text(data.get("law_explanation")) or data["steps"]):
+        def clean(texts):
+            return [s for s in (strip_english(strip_phones(t)[0]) for t in P.strip_urls(texts)) if s]
+
+        data["uncertainty"] = P.add_unanswered(data["uncertainty"], clean(retrieval["unanswered"]))
+        words = clean(plan.get("search_words", []))
+    # Last: the steps above may remove a citation, and that must not leave a gap.
+    data, cited, uncited = P.renumber_citations(data, sources)
+    return data, cited, uncited, words
+
+
 def _as_list(value) -> list:
     if isinstance(value, list):
         return value
@@ -716,33 +761,52 @@ def esc_cited(value, by_n: dict) -> str:
     return _CITE_TOKEN.sub(_sub, out)
 
 
-def render_sources(sources: list, used: set, status: str) -> None:
-    shown = [s for s in sources if s["n"] in used] or sources
-    if not shown:
-        msg = NO_SOURCES_TEXT
-        box("gm-section", esc(msg), "מקורות")
-        return
-    lis = []
-    for s in shown:
-        label = f"[{s['n']}] {s['law_title']} — {s['section_label']}"
-        if s["section_title"]:
-            label += f": {s['section_title']}"
-        lis.append(f'<li><a href="{html.escape(s["url"], quote=True)}" target="_blank" rel="noopener">{esc(label)}</a></li>')
-    body = f'<ul class="gm-sources">{"".join(lis)}</ul><p class="gm-attrib">{esc(ATTRIBUTION)}</p>'
+def source_label(s: dict, numbered: bool = True) -> str:
+    label = f"{s['law_title']} — {s['section_label']}"
+    if s["section_title"]:
+        label += f": {s['section_title']}"
+    return f"[{s['n']}] {label}" if numbered else label
+
+
+def _source_items(sources: list, numbered: bool = True) -> str:
+    return "".join(
+        f'<li><a href="{html.escape(s["url"], quote=True)}" target="_blank" rel="noopener">'
+        f"{esc(source_label(s, numbered))}</a></li>"
+        for s in sources
+    )
+
+
+def render_sources(cited: list, uncited: list, search_words: list) -> None:
+    if cited:
+        body = f'<ul class="gm-sources">{_source_items(cited)}</ul>'
+    else:
+        body = f"<p>{esc(NO_CITED_TEXT if uncited else NO_SOURCES_TEXT)}</p>"
+    if cited or uncited:
+        body += f'<p class="gm-attrib">{esc(ATTRIBUTION)}</p>'
+    link = P.kolzchut_link(search_words)
+    if link:
+        body += (
+            f'<p class="gm-sources">{esc(T.KOLZCHUT_LABEL)} '
+            f'<a href="{html.escape(link[1], quote=True)}" target="_blank" rel="noopener">{esc(link[0])}</a></p>'
+        )
     box("gm-section", body, "מקורות")
-    with st.expander("📖 הנוסח המלא של הסעיפים"):
-        for s in shown:
-            head = f"[{s['n']}] {s['law_title']} — {s['section_label']}"
-            if s["section_title"]:
-                head += f": {s['section_title']}"
+    if cited:
+        with st.expander("📖 הנוסח המלא של הסעיפים"):
+            for s in cited:
+                st.markdown(
+                    f'<div class="gm-lawtext"><b>{esc(source_label(s))}</b><br>{esc(s["text"])}</div>',
+                    unsafe_allow_html=True,
+                )
+    if uncited:
+        with st.expander("סעיפים נוספים שנבדקו"):
             st.markdown(
-                f'<div class="gm-lawtext"><b>{esc(head)}</b><br>{esc(s["text"])}</div>',
+                f'<ul class="gm-sources">{_source_items(uncited, numbered=False)}</ul>',
                 unsafe_allow_html=True,
             )
 
 
-def render_answer(data: dict, sources: list, used: set, status: str) -> None:
-    by_n = {s["n"]: s for s in sources}
+def render_answer(data: dict, cited: list, uncited: list, search_words: list) -> None:
+    by_n = {s["n"]: s for s in cited}
 
     short = data.get("short_answer")
     if short:
@@ -774,10 +838,13 @@ def render_answer(data: dict, sources: list, used: set, status: str) -> None:
         lis = []
         for c in contacts:
             if isinstance(c, dict):
-                name, how, why = esc(c.get("name")), esc(c.get("how")), esc_cited(c.get("why"), by_n)
+                name, how, why = esc_cited(c.get("name"), by_n), esc(c.get("how")), esc_cited(c.get("why"), by_n)
                 line = f'<span class="gm-contact-name">{name}</span>'
                 if how:
                     line += f" — {how}"
+                if c.get("link"):  # set only from CONTACT_DIRECTORY
+                    url = html.escape(c["link"], quote=True)
+                    line += f' — <a href="{url}" target="_blank" rel="noopener">{esc(T.CONTACT_LINK_TEXT)}</a>'
                 if why:
                     line += f"<br><small>{why}</small>"
             else:
@@ -785,10 +852,10 @@ def render_answer(data: dict, sources: list, used: set, status: str) -> None:
             lis.append(f"<li>{line}</li>")
         box("gm-section", f"<ul>{''.join(lis)}</ul>", "למי פונים")
 
-    render_sources(sources, used, status)
+    render_sources(cited, uncited, search_words)
 
-    uncertainty = data.get("uncertainty")
-    if isinstance(uncertainty, str) and uncertainty.strip():
+    uncertainty = P.as_text(data.get("uncertainty"))
+    if uncertainty:
         box("gm-uncertain", esc_cited(uncertainty, by_n), "מה לא בטוח")
 
 
@@ -797,18 +864,6 @@ def render_answer(data: dict, sources: list, used: set, status: str) -> None:
 # ---------------------------------------------------------------------------
 def connectivity_check() -> None:
     headers = {"User-Agent": USER_AGENT}
-    st.markdown("**כל זכות**")
-    try:
-        r = requests.get(
-            KOLZCHUT_TEST_URL,
-            headers={**headers, "Accept": "text/markdown"},
-            timeout=15,
-        )
-        st.text(f"HTTP status: {r.status_code}\nContent-Type: {r.headers.get('Content-Type', '')}")
-        st.code(r.text[:300], language=None)
-    except Exception as e:
-        st.text(f"שגיאה: {type(e).__name__}: {e}")
-
     st.markdown("**ויקיטקסט (ספר החוקים הפתוח)**")
     try:
         r = requests.get(
@@ -878,7 +933,10 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
                         q,
                         is_emergency,
                         T.PROMPT_VERSION,
-                        W.format_sources_for_prompt(sources),
+                        "\n\n".join(filter(None, [
+                            W.format_sources_for_prompt(sources, q),
+                            W.format_sub_questions(retrieval["plan"].get("sub_questions", []), sources),
+                        ])),
                         W.format_people_for_prompt(retrieval["plan"].get("people", [])),
                     )
             except RateLimited:
@@ -888,26 +946,19 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
 
             if raw is not None:
                 data = parse_answer(raw)
-                valid = {s["n"] for s in sources}
                 if data is not None:
-                    data, used = apply_section_refs(data, sources)
-                    data, cited = apply_citations(data, valid)
-                    has_minor = any(
-                        p.get("age_group") in ("minor", "unknown")
-                        for p in retrieval["plan"].get("people", [])
-                    )
-                    render_answer(
-                        sanitize_answer(data, has_minor), sources, used | cited, retrieval["status"]
-                    )
+                    render_answer(*finalize_answer(data, retrieval, flags["self_harm"]))
                 elif raw.strip():
-                    text, used = clean_citations(strip_phones(raw)[0], valid)
-                    box("gm-raw", esc(text))
-                    render_sources(sources, used, retrieval["status"])
+                    text = clean_citations(P.strip_urls(strip_phones(raw)[0]), {s["n"] for s in sources})[0]
+                    data, cited, uncited = P.renumber_citations({"law_explanation": text}, sources)
+                    box("gm-raw", esc(data["law_explanation"]))
+                    render_sources(cited, uncited, [])
                 else:
                     st.error("התקבלה תשובה ריקה. נסו שוב בעוד רגע.")
                 box("gm-final", esc(FINAL_NOTE))
 
-st.markdown("<br>", unsafe_allow_html=True)
-with st.expander("🔧 בדיקת חיבור למקורות (זמני)"):
-    if st.button("בדוק חיבור"):
-        connectivity_check()
+if st.query_params.get("debug") == "1":
+    st.markdown("<br>", unsafe_allow_html=True)
+    with st.expander("🔧 בדיקת חיבור למקורות (זמני)"):
+        if st.button("בדוק חיבור"):
+            connectivity_check()

@@ -1,10 +1,24 @@
 """Small Groq helper shared by the planner, the reranker and the answer step."""
 
 import os
+import time
+
+MAX_RETRY_WAIT = 10  # the longest rate-limit wait, in seconds, that we sit out
 
 
 class RateLimited(Exception):
-    pass
+    """retry_after: seconds Groq asked us to wait, or None if it did not say."""
+
+    def __init__(self, retry_after=None):
+        super().__init__()
+        self.retry_after = retry_after
+
+
+def _retry_after(error):
+    try:
+        return float(error.response.headers.get("retry-after"))
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 class GroqFailed(Exception):
@@ -58,7 +72,7 @@ def chat_json(model: str, messages: list, params: dict) -> str:
             resp = client.chat.completions.create(model=model, messages=messages, **params)
             return resp.choices[0].message.content or ""
         except groq_lib.RateLimitError as e:
-            raise RateLimited() from e
+            raise RateLimited(_retry_after(e)) from e
         except groq_lib.BadRequestError as e:
             msg = str(e).lower()
             bad = [p for p in params if p in msg]
@@ -67,8 +81,24 @@ def chat_json(model: str, messages: list, params: dict) -> str:
             params.pop(bad[0])  # remove only the rejected parameter, retry
         except groq_lib.APIStatusError as e:
             if getattr(e, "status_code", None) == 429:
-                raise RateLimited() from e
+                raise RateLimited(_retry_after(e)) from e
             raise GroqFailed() from e
         except Exception as e:  # network errors etc.
             raise GroqFailed() from e
     raise GroqFailed()
+
+
+def retry_once(call):
+    """Run call(); if it fails, run it once more, after the wait Groq asked for if that is
+    short. A long rate limit is raised at once."""
+    try:
+        return call()
+    except MissingKey:
+        raise
+    except RateLimited as e:
+        if e.retry_after is None or e.retry_after > MAX_RETRY_WAIT:
+            raise
+        time.sleep(e.retry_after + 0.5)
+    except Exception:
+        pass
+    return call()
