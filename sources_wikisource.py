@@ -14,12 +14,14 @@ import html
 import json
 import re
 import threading
+import time
 from urllib.parse import quote
 
 import requests
 import streamlit as st
 
 import llm
+import postprocess as P
 
 API = "https://he.wikisource.org/w/api.php"
 WIKI_BASE = "https://he.wikisource.org/wiki/"
@@ -29,7 +31,7 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 PLANNER_MODEL = "openai/gpt-oss-20b"
-PLANNER_VERSION = "3.0"
+PLANNER_VERSION = "3.1"
 SPLIT_VERSION = "3.0"  # bump when split_sections changes, so cached laws are split again
 
 MAX_LAWS = 3
@@ -44,7 +46,7 @@ MAX_TITLE_CHARS = 70
 MAX_SECTIONS = 8
 MAX_PER_LAW = 6
 SECTION_CHARS = 1000
-TOTAL_CHARS = 5600
+TOTAL_CHARS = 5000
 LAW_PREFIXES = ("חוק", "פקודת", "תקנות")
 
 DAY = 24 * 60 * 60
@@ -54,6 +56,15 @@ _HTTP_LOCK = threading.Lock()
 
 
 def _api_get(params: dict) -> dict:
+    """One Wikisource call, tried once more after a passing network or server error."""
+    try:
+        return _api_get_once(params)
+    except (requests.RequestException, ValueError):
+        time.sleep(1)
+        return _api_get_once(params)
+
+
+def _api_get_once(params: dict) -> dict:
     with _HTTP_LOCK:
         r = requests.get(
             API,
@@ -70,13 +81,13 @@ def _api_get(params: dict) -> dict:
 # ---------------------------------------------------------------------------
 PLANNER_PROMPT = """Plan a search in the Israeli law book for a legal question. Return ONLY JSON:
 {"law_titles": [...], "keywords": [...], "sub_questions": [...], "search_words": [...], "topic": "employment|other", "people": [{"who": "...", "age_group": "adult|minor|unknown"}]}
-- law_titles: up to 3 real Israeli laws likely to apply, Hebrew short title without year ("חוק העונשין", "חוק עבודת הנוער"). Omit any law you are not sure exists.
+- law_titles: up to 3 real Israeli laws likely to apply, Hebrew short title without year ("חוק העונשין", "חוק עבודת הנוער"). Omit any law you are not sure exists. Common areas: buying a product or service -> חוק הגנת הצרכן, חוק המכר; renting a home -> חוק השכירות והשאילה; wages -> חוק הגנת השכר, חוק שכר מינימום; insult or rumours -> חוק איסור לשון הרע; photos and privacy -> חוק הגנת הפרטיות; school -> חוק זכויות התלמיד.
 - keywords: up to 8 Hebrew terms as they appear IN THE LAW, never the story's own words. Name the legal concept first (דחף ובעט -> תקיפה; משך וזרק ילד -> תקיפה, הגנה על אדם אחר; עבודה של בן 15 -> העסקת נוער, שעות עבודה), then give each concept twice: noun and verb/participle.
-  Good pairs: "תקיפה","תוקף" | "העסקה","מעסיק" | "הגנה עצמית","מתגונן" | "אחריות פלילית","אחראי". These show the format: use only concepts this question is about.
-- sub_questions: 2 to 5 short Hebrew phrases, each one concrete practical question a person in this situation needs the LAW to answer. When a minor works, always these five: "גיל עבודה מותר", "שעות עבודה ביום ובשבוע", "עבודה בלילה", "הפסקות ומנוחה", "תשלום שכר" (for vacation work the first is "גיל עבודה מותר בחופשה"). For a fight: "מה נחשב תקיפה", "מתי מותר להגן על אדם אחר בכוח", "מאיזה גיל יש אחריות פלילית". One topic per phrase, no names, no duplicates.
+  Good pairs: "תקיפה","תוקף" | "העסקה","מעסיק" | "הגנה עצמית","מתגונן" | "אחריות פלילית","אחראי" | "אי־התאמה","ממכר" | "ביטול עסקה","מכר מרחוק". These show the format: use only concepts this question is about.
+- sub_questions: 2 to 5 short Hebrew phrases, each one concrete practical question a person in this situation needs the LAW to answer. When a minor works, always these five: "גיל עבודה מותר", "שעות עבודה ביום ובשבוע", "עבודה בלילה", "הפסקות ומנוחה", "תשלום שכר לנוער וגובה השכר" (for vacation work the first is "גיל עבודה מותר בחופשה"). For a fight: "מה נחשב תקיפה", "מתי מותר להגן על אדם אחר בכוח", "מאיזה גיל יש אחריות פלילית". For a purchase that went wrong: "מתי מוצר נחשב לא תקין (אי־התאמה)", "ביטול העסקה ועד מתי", "מה המוכר צריך להחזיר". One topic per phrase, no names, no duplicates.
 - search_words: 2 or 3 everyday Hebrew words naming the topic, for a rights-website search ("עבודת נוער", "חופשת קיץ").
 - topic: "employment" if the question is about work, wages or an employer; otherwise "other".
-- people: everyone the story mentions. Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint."""
+- people: everyone the story mentions, each "who" in the user's own words, never a new verb, and nobody the story does not mention (the list may be empty). Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint."""
 
 AGE_GROUPS = ("adult", "minor", "unknown")
 
@@ -165,6 +176,14 @@ def plan_query(question: str) -> dict:
     global LAST_PLAN_ERROR
     try:
         plan = _plan_cached(question, PLANNER_VERSION)
+        plan = {
+            **plan,
+            "people": [
+                {**p, "who": P.own_words_label(p["who"], question)}
+                for p in plan["people"] if P.is_mentioned(p["who"], question)
+            ],
+            "sub_questions": list(dict.fromkeys(P.own_words_text(s, question) for s in plan["sub_questions"])),
+        }
         LAST_PLAN_ERROR = None
         return plan
     except Exception as e:
@@ -425,6 +444,47 @@ def score_section(section: dict, keyword_stems: list) -> list:
     return scores
 
 
+def _blocks(text: str) -> list:
+    """Split a section into its top-level sub-sections, (א), (ב)… Lines before the first
+    one, and the numbered items under each, stay with the block they belong to."""
+    out = []
+    for line in text.split("\n"):
+        if re.match(r"\([א-ת]{1,2}\d*\)", line) or not out:
+            out.append(line)
+        else:
+            out[-1] += "\n" + line
+    return out
+
+
+def focus_text(text: str, limit: int, about: str) -> str:
+    """Shorten a long section to the sub-sections closest to the question. Cutting off the
+    tail would often lose the rule itself: a right to cancel can be sub-section (ג)."""
+    blocks = _blocks(text)
+    if len(text) <= limit or len(blocks) == 1:
+        return _trim(text, limit)
+    wanted = _token_variants(about)
+
+    def score(i):
+        block = blocks[i]
+        hits = len(wanted & _token_variants(block))
+        grants = bool(re.search(r"(?<![א-ת])(?:רשאי|זכאי|מותר|לא יועסק|יחזיר)", block))
+        return (hits + 4 * grants) / (1 + len(block) / 1500)
+
+    kept, room = {}, limit
+    for i in sorted(range(len(blocks)), key=score, reverse=True):
+        if room < 120:
+            break
+        kept[i] = _trim(blocks[i], room)
+        room -= len(kept[i]) + 3
+    out, last = [], -1
+    for i in sorted(kept):
+        if i != last + 1:
+            out.append("…")
+        out.append(kept[i])
+        last = i
+    return "\n".join(out + (["…"] if last < len(blocks) - 1 else []))
+
+
 def _trim(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -492,10 +552,23 @@ def _key(sec: dict) -> tuple:
     return sec["law_title"], sec["section_label"]
 
 
-def expand_candidates(candidates: list) -> list:
+# Titles about running or enforcing the law, which rarely answer a person's question.
+_ADMIN_TITLE = re.compile(
+    r"עיצום|קנס|ערעור|אציל|לאצול|דיווח|תחילה|תחילת|שמירת|הודעת|הממונה|טיעון|ריבית|עונשין|ביצוע ותקנות|ערבון|עירבון"
+    r"|מחמירות|נהלים|תקנות|ראיה|ראיות|מכס|פרסום|התחייבות|ועדה|ועדות|אגרות|צו "
+)
+
+
+# Titles of sections that never answer a person's question: a bare "ביטול" repeals an old law.
+_BOILERPLATE = re.compile(r"ביטול|תחילה|תחילת תוקף|תחולה|פרסום|הגדרות|פירושים|שמירת דינים|דין המדינה|ביצוע ותקנות")
+
+
+def expand_candidates(candidates: list, about: str = "", laws: tuple = ()) -> list:
     """Add the other sections of each candidate's chapter, or of the whole law if it is
-    small. The keyword candidates come first; the groups then take turns, so that one long
-    chapter cannot use up the room. At most MAX_RERANK_TITLES in total."""
+    small. A small law among `laws` is added even when no keyword matched it. The keyword candidates come first; the groups then take turns, so that one long
+    chapter cannot use up the room. Inside a group, titles that share words with `about` (the
+    sub-questions and keywords) come first and administrative ones last.
+    At most MAX_RERANK_TITLES in total."""
     groups = {}
     for cand in candidates:
         law = cand["law_title"]
@@ -506,9 +579,20 @@ def expand_candidates(candidates: list) -> list:
             groups.setdefault(
                 (law, cand["chapter"]), [s for s in sections if s["chapter"] == cand["chapter"]]
             )
+    for law in laws:
+        if not any(name == law for name, _ in groups):
+            sections = [s for s in fetch_law_sections(law) if _usable(s)]
+            if len(sections) <= SMALL_LAW_SECTIONS:
+                groups[(law, None)] = sections
     out = list(candidates)
     seen = {_key(c) for c in candidates}
-    queues = [[s for s in g if _key(s) not in seen] for g in groups.values()]
+    wanted = _token_variants(about)
+
+    def rank(sec):
+        admin = bool(_ADMIN_TITLE.search(sec["section_title"]))
+        return admin, -len(wanted & _token_variants(sec["section_title"])), sec["order"]
+
+    queues = [sorted((s for s in g if _key(s) not in seen), key=rank) for g in groups.values()]
     while any(queues) and len(out) < MAX_RERANK_TITLES:
         for q in queues:
             while q and _key(q[0]) in seen:
@@ -522,16 +606,13 @@ def expand_candidates(candidates: list) -> list:
 # ---------------------------------------------------------------------------
 # g) Rerank the candidates with the small model (titles only, no section text)
 # ---------------------------------------------------------------------------
-RERANK_PROMPT = f"""You choose sections of Israeli law that answer a user's legal question.
+RERANK_PROMPT = f"""You find the sections of Israeli law that answer a user's legal question.
 You get the question, numbered sub_questions, and candidate sections grouped by law, as "id | title". An id is the law's letter and the section number, e.g. A15א.
-Choose up to {MAX_SECTIONS} ids (at most {MAX_PER_LAW} from one law), most relevant first. For each, list the numbers of the sub_questions that section's title shows it answers: usually one, may be empty.
-- Cover every sub_question that some candidate answers. If no candidate title fits a sub_question, do not force a match.
-- Prefer the section that defines the offence, the right or the rule, over procedural, administrative or penalty-only sections. If the question is about an offence, include the section that defines it (e.g. "תקיפה – מהי").
-- Always include an exception made for this very situation (e.g. "עבודה בחופשת לימודים" for summer work).
-- Titles are terse legal wording: "קטינות" in the Penal Law is the age of criminal responsibility; "יום עבודה ושבוע עבודה" is the limit on working hours.
-- A section about a special kind of victim or offender (שוטר, סוהר, עובד ציבור, זקן, חסר ישע) is relevant ONLY if the question really involves such a person. Otherwise pick the plain version of the offence.
-- A defence or exemption the question raises (e.g. הגנה עצמית) is highly relevant; keep it.
-Return ONLY JSON: {{"sections": [{{"id": "A15א", "answers": [1]}}, {{"id": "B82", "answers": []}}]}}, with ids copied exactly from the list."""
+For EACH sub_question list the 1 to 3 ids that answer it, best first, from any of the laws: the rule itself, an exception made for this very situation (e.g. "עבודה בחופשת לימודים" for summer work), and what follows from the rule (the right to cancel AND what is returned after it). If no title fits, give []. In "also" put up to 2 more ids that matter to the question, such as the section that defines the offence (e.g. "תקיפה – מהי") or a defence it raises.
+- Prefer the section that defines the offence, the right or the rule, over procedural, administrative or penalty-only sections.
+- A section about a special kind of victim or offender (שוטר, סוהר, עובד ציבור, זקן, חסר ישע) or a special place (בית מגורים, משק חקלאי) or kind of deal (תיירות, יחידות נופש, שירותי רפואה) is relevant ONLY if the question is about one. Otherwise pick the plain version.
+- Titles are terse legal wording; words in brackets after a title explain it.
+Return ONLY JSON: {{"answers": {{"1": ["A15א", "B82"], "2": []}}, "also": ["A3"]}}, with ids copied exactly from the list."""
 
 
 def _estimate_tokens(text: str) -> int:
@@ -549,6 +630,9 @@ def rerank_message(question: str, candidates: list, sub_questions: list) -> tupl
     budget = MAX_RERANK_TOKENS - _estimate_tokens(RERANK_PROMPT) - _estimate_tokens(head)
     kept, laws = [], set()
     for cand in candidates:
+        # a bare number tells the reranker nothing, and boilerplate misleads it
+        if not cand["section_title"] or _BOILERPLATE.fullmatch(cand["section_title"]):
+            continue
         cost = _estimate_tokens(_candidate_line("A", cand)) + 1
         if cand["law_title"] not in laws:
             cost += _estimate_tokens(cand["law_title"]) + 2
@@ -568,30 +652,50 @@ def rerank_message(question: str, candidates: list, sub_questions: list) -> tupl
     return head + "\n" + "\n".join(lines), by_id
 
 
+# Plain words for titles that do not say what the section is about.
+TITLE_HINTS = {
+    "קטינות": "גיל אחריות פלילית",
+    "יום עבודה ושבוע עבודה": "שעות עבודה מותרות",
+    "עבודה בחופשת לימודים": "גיל עבודה בחופש",
+    "עסקת מכר מרחוק": "קנייה באינטרנט או בטלפון: זכות ביטול ועד מתי",
+    "תוצאות ביטול עסקה": "מה המוכר מחזיר, גם בשל פגם",
+    "אי־התאמה": "מוצר פגום או שונה מהמוזמן",
+    "הודעה על אי־התאמה": "להודיע למוכר על הפגם",
+    "ניכוי מהמחיר": "הפחתת מחיר בשל פגם",
+    "זוטי דברים": "מעשה קל ערך",
+    "הגנה עצמית": "גם הגנה על אדם אחר",
+}
+
+
 def _candidate_line(letter: str, sec: dict) -> str:
     number = re.sub(r"^סעיף\s+", "", sec["section_label"]).replace(" ", "_")
-    return f"{letter}{number} | {_trim(sec['section_title'], MAX_TITLE_CHARS)}"
+    hint = TITLE_HINTS.get(sec["section_title"])
+    return f"{letter}{number} | {_trim(sec['section_title'], MAX_TITLE_CHARS)}" + (f" ({hint})" if hint else "")
 
 
 def parse_ranking(raw: str, ids: tuple, n_subs: int) -> list:
-    """Return [(id, [sub-question numbers])] in the model's order, known ids only."""
-    out, seen = [], set()
-    for item in json.loads(raw).get("sections", []):
-        if not isinstance(item, dict):
-            item = {"id": item}
-        i = str(item.get("id") or "").strip()
-        if i not in ids or i in seen:
-            continue
-        seen.add(i)
-        raw_answers = item.get("answers")
-        answers = []
-        for a in raw_answers if isinstance(raw_answers, list) else []:
-            if str(a).isdigit() and 1 <= int(a) <= n_subs and int(a) not in answers:
-                answers.append(int(a))
-        out.append((i, answers))
-    if not out:
+    """Return [(id, [sub-question numbers])], best first, known ids only: the first choice
+    for every sub-question, then the second choices, and so on; "also" comes last."""
+    data = json.loads(raw)
+    by_question = data.get("answers") if isinstance(data.get("answers"), dict) else {}
+    lists = {}
+    for i in range(1, n_subs + 1):
+        value = by_question.get(str(i))
+        lists[i] = [str(v).strip() for v in value if str(v).strip() in ids][:3] if isinstance(value, list) else []
+    also = data.get("also") if isinstance(data.get("also"), list) else []
+    ranked = {}
+    for place in range(3):
+        for i, found in lists.items():
+            if place < len(found):
+                answers = ranked.setdefault(found[place], [])
+                if i not in answers:
+                    answers.append(i)
+    for v in also[:2]:
+        if str(v).strip() in ids:
+            ranked.setdefault(str(v).strip(), [])
+    if not ranked:
         raise ValueError("reranker returned no known ids")
-    return out
+    return list(ranked.items())
 
 
 @st.cache_data(ttl=DAY, show_spinner=False)
@@ -615,7 +719,7 @@ def _rerank_cached(message: str, ids: tuple, n_subs: int, version: str) -> list:
 def choose_sections(ranked: list, n_subs: int) -> list:
     """Apply the caps to sections ranked best first. The first section that answers each
     sub-question is kept before the rest, so a cap never drops the only answer to one.
-    Sections that answer nothing fill the room that is left."""
+    The rest follow in rank order."""
     chosen, per_law = set(), {}
 
     def take(i):
@@ -632,9 +736,62 @@ def choose_sections(ranked: list, n_subs: int) -> list:
             if sub in sec.get("answers", []):
                 take(i)
                 break
-    for i in sorted(range(len(ranked)), key=lambda i: not ranked[i].get("answers")):
+    for i in range(len(ranked)):
         take(i)
     return [ranked[i] for i in sorted(chosen)]
+
+
+MAX_ADDED = 3
+
+
+_REFERENCE_LIST = re.compile(r"סעי(?:ף|פים)\s+((?:\d+[א-ת]{0,3}\d*(?:\([^()\s]{1,3}\))*(?:,\s*|\s+או\s+|\s+ו[־-]?\s*)?)+)")
+
+
+def referenced_numbers(text: str) -> list:
+    """Section numbers of the same law that a section relies on: "לפי סעיפים 14א(ג) או 14ג(ג)"."""
+    found = []
+    for m in _REFERENCE_LIST.finditer(text):
+        if re.match(r"\s*(?:ל|של |ב)(?:חוק|פקודת)", text[m.end():]):
+            continue  # a section of another law
+        found += re.findall(r"\d+[א-ת]{0,3}\d*", re.sub(r"\([^()]*\)", "", m[1]))
+    return list(dict.fromkeys(found))
+
+
+def add_related_sections(chosen: list, keywords: list, laws: list) -> list:
+    """Add up to MAX_ADDED sections: first those that open by building on a chosen section (when
+    a deal may be cancelled -> what is returned after it), then those whose title contains a
+    whole legal term from the plan, then those that a chosen section relies on. The reranker tends to stop at one section for each
+    question; an added one that does not fit is dropped by the answer model's check."""
+    out = list(chosen)
+    seen = {_key(s) for s in out}
+
+    def add(sec):
+        in_law = sum(s["law_title"] == sec["law_title"] for s in out)
+        if (
+            _key(sec) in seen or not _usable(sec) or _BOILERPLATE.fullmatch(sec["section_title"])
+            or len(out) - len(chosen) >= MAX_ADDED or in_law >= MAX_PER_LAW or len(out) >= MAX_SECTIONS
+        ):
+            return
+        seen.add(_key(sec))
+        out.append({**sec, "answers": []})
+
+    for sec in chosen:
+        for other in fetch_law_sections(sec["law_title"]):
+            if sec["section_number"] in referenced_numbers(other["text"][:80]) and not _ADMIN_TITLE.search(
+                other["section_title"]
+            ):
+                add(other)
+    pool = [s for law in laws for s in fetch_law_sections(law)]
+    for stems in (set(_keyword_stems(k)) for k in keywords):
+        named = [s for s in pool if len(stems) > 1 and stems <= _token_variants(s["section_title"])]
+        if named:
+            add(min(named, key=lambda s: len(s["section_title"])))
+    for sec in chosen:
+        by_number = {s["section_number"]: s for s in fetch_law_sections(sec["law_title"])}
+        for number in referenced_numbers(sec["text"]):
+            if number in by_number:
+                add(by_number[number])
+    return out
 
 
 LAST_RERANK_ERROR = None  # set when the reranker failed, so a test run can see why
@@ -658,10 +815,10 @@ def rerank_candidates(question: str, candidates: list, sub_questions: list) -> t
     return chosen, [q for i, q in enumerate(sub_questions, 1) if i not in covered]
 
 
-def budget_sections(sections: list) -> list:
+def budget_sections(sections: list, about: str = "", total: int = TOTAL_CHARS) -> list:
     """Apply the per-section and total character limits and number the sources. Room that
     short sections leave free goes to the long ones."""
-    limits, room = {}, TOTAL_CHARS
+    limits, room = {}, total
     by_length = sorted(range(len(sections)), key=lambda i: len(sections[i]["text"]))
     for pos, i in enumerate(by_length):
         limits[i] = min(SECTION_CHARS, len(sections[i]["text"]), room // (len(by_length) - pos))
@@ -669,17 +826,115 @@ def budget_sections(sections: list) -> list:
     out = []
     for i, sec in enumerate(sections):
         clean = {k: v for k, v in sec.items() if k != "_score"}
-        out.append({**clean, "text": _trim(sec["text"], limits[i]), "n": i + 1})
+        out.append({**clean, "text": focus_text(sec["text"], limits[i], about), "n": i + 1})
     return out
 
 
 def select_sections(question: str, laws: list, keywords: list, sub_questions: list) -> tuple:
-    """Return (numbered sources, sub-questions with no matching section)."""
+    """Return (chosen sections, sub-questions with no matching section)."""
     candidates = collect_candidates(laws, keywords)
-    if not candidates:
+    wide = expand_candidates(candidates, " ".join([*sub_questions, *keywords]), tuple(laws))
+    if not wide:
         return [], list(sub_questions)
-    chosen, unanswered = rerank_candidates(question, expand_candidates(candidates), sub_questions)
-    return budget_sections(chosen), unanswered
+    chosen, unanswered = rerank_candidates(question, wide, sub_questions)
+    if LAST_RERANK_ERROR is None:
+        chosen = add_related_sections(chosen, keywords, laws)
+    return chosen, unanswered
+
+
+# ---------------------------------------------------------------------------
+# h) Does each section fit the facts? (small model, before the answer is written)
+# ---------------------------------------------------------------------------
+# A separate call: in one call with the answer, careful reasoning about both does not fit
+# the token limit. Prompt + reply stay under 3,000 tokens.
+CHECK_CHARS = 3000
+CHECK_PROMPT = """For each numbered section of Israeli law, decide whether it fits the facts the user wrote. Compare the section's OWN conditions with those facts.
+status:
+- "applies": the facts meet its conditions, or it is a general limit, ban or duty that governs the very thing the user asks about (daily hours, night work, breaks, a time limit to cancel). The user needs to know it even if the story says nothing about it.
+- "depends": the facts meet some conditions and others are open. Also a definition, defence, age rule or protection that becomes relevant only if some open fact is true (was the force needed at that moment, is the child under 12, did the employer or seller break a duty).
+- "does_not_apply": a main condition is contradicted, or nothing in the story suggests it; or it is about another kind of person, place, deal or harm (defending a home, drunkenness, a purchase of tourism) that the story does not mention. A duty of a parent whose breach endangered a dependent's life or health does not fit just because a parent appears in the story. A section that requires an injury does not fit if no injury is described.
+facts: at most 8 Hebrew words from the user's story that meet its conditions, "" if none.
+missing: only for "depends": 1 or 2 open conditions, each a short Hebrew phrase starting with "האם".
+states: numbers of the sub_questions (not of the sections) whose rule the section's text really gives. One that only mentions the topic, or only says that a right is not cancelled, does not give the rule.
+Return ONLY JSON with one entry for EVERY section: {"sections": [{"id": 1, "status": "...", "facts": "...", "missing": [], "states": [1]}]}"""
+
+
+@st.cache_data(ttl=DAY, show_spinner=False)
+def _check_cached(message: str, version: str) -> list:
+    efforts = iter(["medium", "low"])  # if careful thinking uses up the room, think less
+
+    def ask():
+        raw = llm.chat_json(
+            PLANNER_MODEL,
+            [{"role": "system", "content": CHECK_PROMPT}, {"role": "user", "content": message}],
+            {
+                "temperature": 0,
+                "reasoning_effort": next(efforts),
+                "max_completion_tokens": 1200,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        found = json.loads(raw).get("sections")
+        if not isinstance(found, list) or not found:
+            raise ValueError("no section check in the reply")
+        return found
+
+    return llm.retry_once(ask)
+
+
+LAST_CHECK_ERROR = None  # set when the check failed, so a test run can see why
+
+
+def check_sections(question: str, chosen: list, sub_questions: list, about: str = "") -> tuple:
+    """Return (numbered sources, check). The sections that fit come first, with their text;
+    those that do not fit follow, only to be listed as "also checked". If the check fails,
+    every section is kept and check is empty."""
+    global LAST_CHECK_ERROR
+    LAST_CHECK_ERROR = None
+    if not chosen:
+        return [], {}
+    brief = budget_sections(chosen, about, CHECK_CHARS)
+    ages = mentioned_ages(question)
+    subs = "\n".join(f"{i}. {q}" for i, q in enumerate(sub_questions, 1)) or "(none)"
+    texts = "\n\n".join(f"[{s['n']}] {s['section_title']}\n{_mark_rules_by_age(s, ages)}" for s in brief)
+    try:
+        raw = _check_cached(f"question: {question}\n\nsub_questions:\n{subs}\n\nsections:\n{texts}", PLANNER_VERSION)
+        check = P.read_section_check(raw, brief)
+        if not check:
+            raise ValueError("the section check has no usable entry")
+    except Exception as e:
+        LAST_CHECK_ERROR = f"{type(e).__name__}: {e}"
+        return budget_sections(chosen, about), {}
+    for s in brief:  # an entry the model skipped: keep the section and the reranker's view of it
+        check.setdefault(s["n"], {"status": "depends", "missing": [], "states": list(s.get("answers", []))})
+        # An exemption ("לא יישא אדם באחריות…") always hangs on its own conditions.
+        if check[s["n"]]["status"] == "applies" and re.match(r"(?:\(א\) )?לא יישא אדם באחריות", s["text"]):
+            check[s["n"]]["status"] = "depends"
+    # The law itself says which rule gives way: "על אף האמור בסעיף 2".
+    for special, general in find_overrides(brief):
+        if check[special]["status"] != "does_not_apply":
+            check[general] = {"status": "does_not_apply", "missing": [], "states": []}
+    fits = [i for i in range(len(chosen)) if check[i + 1]["status"] != "does_not_apply"]
+    unfit = [i for i in range(len(chosen)) if i not in fits]
+    sources = budget_sections([chosen[i] for i in fits], about)
+    sources += [{**brief[i], "n": len(fits) + k} for k, i in enumerate(unfit, 1)]
+    return sources, {new: check[old + 1] for new, old in enumerate(fits + unfit, 1)}
+
+
+def fitting_sources(retrieval: dict) -> list:
+    """The sources the answer model may see and cite."""
+    check = retrieval.get("check") or {}
+    return [s for s in retrieval["sources"] if check.get(s["n"], {}).get("status") != "does_not_apply"]
+
+
+def format_open_conditions(check: dict) -> str:
+    lines = [
+        f"[{n}]: " + ("; ".join(c["missing"]) or "the conditions in its own text")
+        for n, c in check.items() if c["status"] == "depends"
+    ]
+    if not lines:
+        return ""
+    return "OPEN CONDITIONS (the story does not say; the source helps only if they hold):\n" + "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -693,28 +948,46 @@ def find_laws(law_titles: list, keywords: list) -> list:
     except Exception:
         pass
     try:
-        for t in search_laws(tuple(keywords)):
-            if t not in laws:
+        named = bool(laws)
+        # Two real laws named by the planner are enough: a third one that only shares words
+        # with the question would take up room among the candidates.
+        for t in search_laws(tuple(keywords)) if len(laws) < 2 else []:
+            # With a law named by the planner, a regulation that merely shares a word with the
+            # question (e.g. "מוצרי עוף" for a faulty product) only takes up room.
+            if t not in laws and not (named and _is_regulation(t)):
                 laws.append(t)
     except Exception:
         pass
     return laws[:MAX_LAWS]
 
 
+LAST_RETRIEVE_ERROR = None  # set when the search failed, so a test run can see why
+
+
 def retrieve(question: str) -> dict:
     """Return {"status": "ok"|"none"|"error", "sources": [...], "plan": {...}, "laws": [...],
-    "unanswered": [sub-questions with no matching section]}. Never raises."""
+    "unanswered": [sub-questions with no matching section], "check": see check_sections}.
+    Never raises."""
+    global LAST_RETRIEVE_ERROR
+    LAST_RETRIEVE_ERROR = None
     plan = plan_query(question)
     try:
         laws = find_laws(plan["law_titles"], plan["keywords"])
         if not laws:
             return {"status": "none", "sources": [], "plan": plan, "laws": [], "unanswered": plan["sub_questions"]}
-        sources, unanswered = select_sections(question, laws, plan["keywords"], plan["sub_questions"])
+        chosen, unanswered = select_sections(question, laws, plan["keywords"], plan["sub_questions"])
+        about = " ".join([question, *plan["keywords"], *plan["sub_questions"]])
+        sources, check = check_sections(question, chosen, plan["sub_questions"], about)
+        if LAST_PLAN_ERROR and LAST_CHECK_ERROR:
+            # The small model is unavailable: these sections only share words with the question,
+            # and nothing has compared them with the facts. No source is better than a wrong one.
+            raise RuntimeError(f"sections not checked: {LAST_CHECK_ERROR}")
         return {
             "status": "ok" if sources else "none", "sources": sources, "plan": plan,
-            "laws": laws, "unanswered": unanswered,
+            "laws": laws, "unanswered": unanswered, "check": check,
         }
-    except Exception:
+    except Exception as e:
+        LAST_RETRIEVE_ERROR = f"{type(e).__name__}: {e}"
         # The search itself failed, so we cannot say that the book has no such section.
         return {"status": "error", "sources": [], "plan": plan, "laws": [], "unanswered": []}
 
@@ -821,10 +1094,15 @@ def _terms_covering(law: str, ages: list) -> dict:
 _FRACTION_HOURS = {"1⁄4": "רבע שעה (15 דקות)", "1⁄2": "חצי שעה (30 דקות)", "3⁄4": "שלושת רבעי שעה (45 דקות)"}
 
 
+def readable_text(sec: dict) -> str:
+    """The section text with the fraction sign written out; models misread "3⁄4 שעה"."""
+    return re.sub(r"([13]⁄[24]) שעה", lambda m: _FRACTION_HOURS.get(m[1], m[0]), sec["text"])
+
+
 def _mark_rules_by_age(sec: dict, ages: list) -> str:
     """The section text for the prompt. A line that speaks only of an age group which the
-    person in the question is not in gets a warning; the page itself shows the plain text."""
-    text = re.sub(r"([13]⁄[24]) שעה", lambda m: _FRACTION_HOURS.get(m[1], m[0]), sec["text"])
+    person in the question is not in becomes a short note; the page shows the full text."""
+    text = readable_text(sec)
     covers = _terms_covering(sec["law_title"], ages) if ages else {}
     if not covers:
         return text
@@ -835,7 +1113,7 @@ def _mark_rules_by_age(sec: dict, ages: list) -> str:
 
     who = " or ".join(f"{a}-year-old" for a in ages)
     return "\n".join(
-        f"[DOES NOT APPLY to a {who}; never mention it] {line}"
+        f"[DOES NOT APPLY to a {who}; never mention it] {_trim(line, 60)}"
         if mentions(line, False) and not mentions(line, True) else line
         for line in text.split("\n")
     )
@@ -846,6 +1124,5 @@ def format_sub_questions(sub_questions: list, sources: list) -> str:
     lines = []
     for i, q in enumerate(sub_questions, 1):
         nums = "".join(f"[{s['n']}]" for s in sources if i in s.get("answers", []))
-        if nums:
-            lines.append(f"- {q}: {nums}")
-    return "SUB_QUESTIONS to cover in law_explanation:\n" + "\n".join(lines) if lines else ""
+        lines.append(f"{i}. {q}" + (f" (see {nums})" if nums else ""))
+    return "SUB_QUESTIONS:\n" + "\n".join(lines) if lines and sources else ""

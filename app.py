@@ -153,8 +153,8 @@ def render_emergency(flags: dict) -> None:
 # ---------------------------------------------------------------------------
 ANSWER_PARAMS = {
     "temperature": 0.2,
-    "reasoning_effort": "medium",  # "low" ignores exceptions in the law
-    "max_completion_tokens": 3500,
+    "reasoning_effort": "medium",  # "low" ignores exceptions and assumes facts
+    "max_completion_tokens": 2600,  # prompt + answer stay under ~6,000 tokens
     "response_format": {"type": "json_object"},
 }
 
@@ -571,7 +571,7 @@ def sanitize_answer(data: dict, has_minor: bool = False, employment: bool = Fals
     clean = fix_adult_ages(data)
     for key in ("short_answer", "law_explanation", "uncertainty"):
         clean[key] = strip_english(soften_complaints(strip_phones(clean.get(key))[0]))
-    steps = [strip_english(strip_phones(s)[0]) for s in _as_list(clean.get("steps"))]
+    steps = [P.fix_imperative(strip_english(strip_phones(s)[0])) for s in _as_list(clean.get("steps"))]
     clean["steps"] = fix_complaint_steps(steps, has_minor)
 
     people = []
@@ -712,16 +712,24 @@ def apply_citations(data: dict, valid: set):
     return clean, used
 
 
-def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False) -> tuple:
+def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, question: str = "") -> tuple:
     """Every code step between the model's JSON and the page.
 
     Returns (data, cited sources, uncited sources, Kol Zchut search words).
     """
     sources, plan = retrieval["sources"], retrieval["plan"]
+    check = retrieval.get("check") or {}
+    covered = P.read_covered(data.get("covered"))
+    data = {k: v for k, v in data.items() if k != "covered"}
     data, _ = apply_section_refs(data, sources)
     data, _ = apply_citations(data, {s["n"] for s in sources})
     has_minor = any(p.get("age_group") in ("minor", "unknown") for p in plan.get("people", []))
     data = sanitize_answer(data, has_minor, P.is_employment(plan, sources))
+    data = P.fix_citation_wording(P.fix_number_gender(P.fix_under_12(P.remove_unfit(data, check))))
+    if question:
+        for p in data["people"]:
+            if isinstance(p, dict) and p.get("who"):
+                p["who"] = P.own_words_label(p["who"], question)
 
     # A refusal, an off-topic question or a self-harm message gets no legal extras.
     words = []
@@ -729,7 +737,15 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False) -> tup
         def clean(texts):
             return [s for s in (strip_english(strip_phones(t)[0]) for t in P.strip_urls(texts)) if s]
 
-        data["uncertainty"] = P.add_unanswered(data["uncertainty"], clean(retrieval["unanswered"]))
+        usable = {
+            s["n"]: W.readable_text(s) for s in sources
+            if check.get(s["n"], {}).get("status") != "does_not_apply"
+        }
+        data = P.require_quantity_sources(data, usable, question)
+        check = {n: {**c, "missing": clean(c["missing"])} for n, c in check.items()}
+        data["uncertainty"] = P.add_missing(data["uncertainty"], check)
+        unanswered = P.uncovered_questions(plan.get("sub_questions", []), retrieval["unanswered"], covered, usable)
+        data["uncertainty"] = P.add_unanswered(data["uncertainty"], clean(unanswered))
         words = clean(plan.get("search_words", []))
     # Last: the steps above may remove a citation, and that must not leave a gap.
     data, cited, uncited = P.renumber_citations(data, sources)
@@ -852,11 +868,11 @@ def render_answer(data: dict, cited: list, uncited: list, search_words: list) ->
             lis.append(f"<li>{line}</li>")
         box("gm-section", f"<ul>{''.join(lis)}</ul>", "למי פונים")
 
-    render_sources(cited, uncited, search_words)
-
     uncertainty = P.as_text(data.get("uncertainty"))
     if uncertainty:
         box("gm-uncertain", esc_cited(uncertainty, by_n), "מה לא בטוח")
+
+    render_sources(cited, uncited, search_words)
 
 
 # ---------------------------------------------------------------------------
@@ -926,7 +942,7 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             raw = None
             with st.spinner("🔎 מחפש בספר החוקים הפתוח..."):
                 retrieval = W.retrieve(q)
-            sources = retrieval["sources"]
+            sources, usable = retrieval["sources"], W.fitting_sources(retrieval)
             try:
                 with st.spinner("✍️ כותב תשובה..."):
                     raw = ask_groq(
@@ -934,8 +950,9 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
                         is_emergency,
                         T.PROMPT_VERSION,
                         "\n\n".join(filter(None, [
-                            W.format_sources_for_prompt(sources, q),
-                            W.format_sub_questions(retrieval["plan"].get("sub_questions", []), sources),
+                            W.format_sources_for_prompt(usable, q),
+                            W.format_open_conditions(retrieval.get("check") or {}),
+                            W.format_sub_questions(retrieval["plan"].get("sub_questions", []), usable),
                         ])),
                         W.format_people_for_prompt(retrieval["plan"].get("people", [])),
                     )
@@ -947,9 +964,9 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             if raw is not None:
                 data = parse_answer(raw)
                 if data is not None:
-                    render_answer(*finalize_answer(data, retrieval, flags["self_harm"]))
+                    render_answer(*finalize_answer(data, retrieval, flags["self_harm"], q))
                 elif raw.strip():
-                    text = clean_citations(P.strip_urls(strip_phones(raw)[0]), {s["n"] for s in sources})[0]
+                    text = clean_citations(P.strip_urls(strip_phones(raw)[0]), {s["n"] for s in usable})[0]
                     data, cited, uncited = P.renumber_citations({"law_explanation": text}, sources)
                     box("gm-raw", esc(data["law_explanation"]))
                     render_sources(cited, uncited, [])

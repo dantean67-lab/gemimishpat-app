@@ -187,7 +187,7 @@ class Page(unittest.TestCase):
         return at, "\n".join(m.value for m in at.markdown)
 
     def test_answer_page(self):
-        at, page = self.run_page({"short_answer": "כן", "law_explanation": "א [3]. ב [1].",
+        at, page = self.run_page({"short_answer": "כן", "law_explanation": "א [3]. ב [1].", "steps": ["לבקש החזר"],
                                   "who_to_contact": [{"name": "מפקח עבודה", "why": "תלונה"}]})
         self.assertEqual([e.label for e in at.expander], ["📖 הנוסח המלא של הסעיפים", "סעיפים נוספים שנבדקו"])
         self.assertIn("[1] חוק עבודת הנוער — סעיף 3", page)
@@ -196,6 +196,10 @@ class Page(unittest.TestCase):
         self.assertIn("שעונה על: תשלום שכר", page)
         self.assertIn(T.KOLZCHUT_LABEL, page)
         self.assertIn('href="https://www.gov.il/he/departments/units/regularization-and-enforcement"', page)
+        order = ["<h4>בשורה אחת", "<h4>מה החוק אומר", "<h4>מה אפשר לעשות", "<h4>למי פונים", "<h4>מה לא בטוח",
+                 "<h4>מקורות", "gm-lawtext\"", "סעיף 2"]
+        places = [page.index(x) for x in order]
+        self.assertEqual(places, sorted(places))
 
     def test_debug_expander_only_with_the_parameter(self):
         labels = [e.label for e in self.run_page({"law_explanation": "א [1]"}, debug=True)[0].expander]
@@ -205,10 +209,12 @@ class Page(unittest.TestCase):
 class KolZchut(unittest.TestCase):
     def test_link(self):
         words, url = P.kolzchut_link(["עבודת נוער", "חופשת קיץ"])
-        self.assertEqual(words, "עבודת נוער חופשת קיץ")
+        self.assertEqual(words, "עבודת נוער")  # a second pair would make 4 words
         self.assertRegex(url.split("search=")[1], r"^[\w%.-]+$")
         self.assertEqual(unquote(url.split("search=")[1]), words)
         self.assertIsNone(P.kolzchut_link([]))
+        for phrases in (["תקיפה", "הגנה עצמית", "אחריות פלילית"], ["א ב ג ד ה"], ["א", "ב", "ג", "ד"]):
+            self.assertLessEqual(len(P.kolzchut_link(phrases)[0].split()), 3)
 
     def test_only_the_constant_mentions_the_site(self):
         for mod in (app, P, W):
@@ -264,9 +270,9 @@ class Retrieval(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^A\d+ \| ", msg, re.M)), len(listed))
 
     def test_parse_ranking(self):
-        raw = json.dumps({"sections": [{"id": "A20", "answers": [1, 9, "2"]}, {"id": "A20"}, {"id": "A99"},
-                                       {"id": 20}, {"id": "B2", "answers": None}]})
-        self.assertEqual(W.parse_ranking(raw, ("A2", "A20", "B2"), 2), [("A20", [1, 2]), ("B2", [])])
+        raw = json.dumps({"answers": {"1": ["A20", "A2", "A99"], "2": ["A20", "B2"], "7": ["A2"]}, "also": ["C5", 3]})
+        self.assertEqual(W.parse_ranking(raw, ("A2", "A20", "B2", "C5"), 2),
+                         [("A20", [1, 2]), ("A2", [1]), ("B2", [2]), ("C5", [])])
 
     def test_ids_are_law_letter_and_section_number(self):
         msg, listed = W.rerank_message("ש", [src(1, num="20"), src(2, law="חוק ב", num="20")], [])
@@ -283,7 +289,7 @@ class Retrieval(unittest.TestCase):
 
     def test_unanswered_sub_questions(self):
         cands = [{**s, "_score": 1.0} for s in self.secs[:3]]
-        reply = '{"sections":[{"id":"A2","answers":[1]}]}'
+        reply = '{"answers":{"1":["A2"]}}'
         W._rerank_cached.clear()
         with mock.patch.object(W.llm, "chat_json", return_value=reply):
             chosen, missing = W.rerank_candidates("ש", cands, ["שעות", "שכר"])
@@ -294,7 +300,7 @@ class Retrieval(unittest.TestCase):
 
     def test_rerank_waits_out_a_short_rate_limit_once(self):
         cands = [{**self.secs[1], "_score": 1.0}]
-        reply = '{"sections":[{"id":"A2","answers":[1]}]}'
+        reply = '{"answers":{"1":["A2"]}}'
         for wait, calls, error in ((3, 2, False), (60, 1, True)):
             W._rerank_cached.clear()
             with mock.patch.object(W.llm, "chat_json", side_effect=[W.llm.RateLimited(wait), reply]) as chat, \
