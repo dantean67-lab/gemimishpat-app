@@ -309,11 +309,19 @@ class LiveQ1(unittest.TestCase):
 
 class Directory(unittest.TestCase):
     def test_consumer_authority(self):
-        for name in ("הרשות להגנת הצרכן ולסחר הוגן", "הרשות להגנת הצרכן", "רשות הגנת הצרכן", "רשות להגנת הצרכן"):
+        for name in ("הרשות להגנת הצרכן ולסחר הוגן", "הרשות להגנת הצרכן", "רשות הגנת הצרכן", "רשות להגנת הצרכן",
+                     "הוועדה להגנת הצרכן"):
             c = app.fix_contacts([{"name": name}])[0]
             self.assertEqual((c["name"], c["how"], c["link"]), (
                 "הרשות להגנת הצרכן ולסחר הוגן", "", "https://www.gov.il/he/service/filing_a_complaint_to_fair_trade_authority"))
         self.assertNotIn("link", app.fix_contacts([{"name": "המועצה הישראלית להגנת הצרכן"}])[0])
+
+
+    def test_invented_committee(self):
+        name = "רשות להגנת הצרכן ולסחר הוגן"
+        for given, want in {"אפשר לפנות להוועדה להגנת הצרכן": f"אפשר לפנות ל{name}", "לפנות לוועדה להגנת הצרכן.": f"לפנות ל{name}.",
+                            "הוועדה להגנת הצרכן": f"ה{name}"}.items():
+            self.assertEqual(P.fix_body_name(given), want)
 
 
 class CitationIsNotASubject(unittest.TestCase):

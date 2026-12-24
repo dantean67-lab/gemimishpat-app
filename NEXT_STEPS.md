@@ -1,16 +1,52 @@
-# Stage 3.6 (branch `stage-3.6`): in progress, not live-tested
+# Stage 3.6 (branch `stage-3.6`): live-tested, NOT passed, not merged
 
-Only items A-D of the addition are done, offline (94 unit tests, plus a replay of the 6 saved answers of stage 3.5). The main stage 3.6 task is not included. **Do not merge into `main` before a live test.**
+Live-tested on 2026-12-24 with all 6 allowed answer runs. **Do not merge into `main`** until Q1 and Q2 pass a live run on the current code. 131 offline unit tests pass, none of them uses the network.
 
-Extra Q1 acceptance criteria:
+| Run | Question | Result |
+|---|---|---|
+| 1 | Q3 | met the criteria; the consumer authority was shown without its link (alias added later) |
+| 2 | Q1 | failed: the check removed the girl's only sentence, so her line said "no section was found" |
+| 3 | Q2 | failed: only 3 of the 5 sources (20 and 24 were judged "does_not_apply") |
+| 4 | Q3 | failed: the planner returned 2 keywords and the Consumer Protection Law sections were not found |
+| 5 | Q1 | failed: the boy's legal position was removed; "reasonable force" was cut from two sentences; "ההדחה" for "הדחיפה" |
+| 6 | Q3 | passed; it named a body that does not exist ("הוועדה להגנת הצרכן"), which code now corrects |
 
-- [ ] The girl is described first as the one harmed (pushed and kicked), then as having no criminal liability for letting her friend cut in line. Code adds the first part; only the prompt asks for the second.
-- [ ] 34יז (זוטי דברים) is never cited as a reason someone may be liable.
-- [ ] "No other way" is attributed only to 34יא (צורך), never to 34י (הגנה עצמית).
-- [ ] No citation is attached to a word; clusters ascend; the short answer has at most 3 citations.
-- [ ] A profession (עורך דין, רופא, פסיכולוג) shows only its purpose.
+Every failure led to a fix. Runs 3 and 4 came from the new fields in the planner prompt, so that prompt is again exactly the one of stage 3.5, and a separate small request (`STORY_PROMPT`) returns who did what to whom and the key unknowns.
 
-The planner's new `harmed` field has never been produced by the real model.
+What the fixes have been checked with:
+
+- Q1 (runs 2 and 5): only by replaying the saved replies through the current code and the real verifier. Both replays met the criteria.
+- Q2: only a retrieval run, without an answer. All 5 sources came back (24 as "depends").
+- Q3: run 6 was live on the current retrieval and check. The body's name was fixed after it.
+
+## To do next
+
+- [ ] One live run of Q1 and one of Q2, 65 seconds apart. If both pass, merge and push.
+- [ ] Q1: the girl is described as the one harmed and without liability for letting her friend cut in; the boy in the order of events and then his legal position; 34יז is not a reason for liability; "no other way" only with 34יא; the father's condition in the short answer; 337 not cited.
+- [ ] Q2: sources 2א, 20, 22, 24, 40א; it says that no section with the youth pay rate was found.
+
+## Faithfulness check (`faithfulness.py`)
+
+- Model: `qwen/qwen3.8-27b`. Limits seen: **100 requests per day**, 8,000 tokens per minute, and 7,000 **input** tokens per minute.
+- It checks only sentences with a citation. Advice without one is covered by the rules in `postprocess.py`.
+- If it fails or times out, the answer is shown as it was, and only the type of the error is logged.
+- It is not fully consistent: the same sentence got "partly" in one run and "supported" in another. Raise `VERSION` when `PROMPT` changes, otherwise cached results are used.
+- The literal "(רק אם...)" on the page came from our own 3.5 prompt, which told the model to write it. The prompt is fixed, and `strip_templates` removes such text.
+
+## Cost per question now
+
+6 requests when nothing is retried: 3 on gpt-oss-20b, 1 on gpt-oss-120b, 2 on Qwen. About 13,600 tokens for Q1 (run 5) and 14,400 for Q3 (run 6).
+
+| Model | Call | Prompt tokens | Reply tokens |
+|---|---|---|---|
+| gpt-oss-20b | Planner (runs 5 and 6) | 804-856 | 134-375 |
+| Qwen | Story (runs 5 and 6) | 402-467 | 86-260 |
+| gpt-oss-20b | Reranker | 890-2,088 | 61-540 |
+| gpt-oss-20b | Section check | 1,116-1,873 | 1,166-2,154 |
+| gpt-oss-120b | Answer | 2,296-3,131 | 1,165-2,745 |
+| Qwen | Faithfulness check | 1,127-3,317 | 201-409 |
+
+gpt-oss-20b is still the bottleneck: about **33 questions a day** (100 / 3). Qwen allows about 50 (100 / 2). The daily limit of gpt-oss-120b is unknown.
 
 ---
 

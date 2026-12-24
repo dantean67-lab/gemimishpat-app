@@ -404,6 +404,14 @@ def quantities(text: str) -> set:
     return out
 
 
+# There is no such committee; the model means the consumer authority.
+_NO_SUCH_BODY = re.compile(r"(?<![א-ת])(?:(ל)ה?וו?עדה|(ה)ו?ועדה) להגנת הצרכן(?: ולסחר הוגן)?")
+
+
+def fix_body_name(text: str) -> str:
+    return _NO_SUCH_BODY.sub(lambda m: f"{m[1] or m[2]}רשות להגנת הצרכן ולסחר הוגן", text)
+
+
 def require_quantity_sources(data: dict, texts: dict, question: str) -> dict:
     """A quantity must be stated, with its unit, by a source that the sentence cites; otherwise the
     sentence is removed. A sentence with a quantity and no citation gets the citation of the source that states
@@ -653,6 +661,7 @@ def finish(data: dict, sources: list, question: str) -> dict:
     data = require_defence_condition(data, {s["n"]: s["text"] for s in sources if s.get("open")})
     data = check_trivial_act(data, {s["n"]: s["text"] for s in sources})
     data = drop_delivery_costs(fix_return_item(data, sources, question), sources)
+    data = _map_strings(data, fix_body_name)
     if "דחף" in question:  # a slip the model makes: "dismissal" for "push"
         data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])(ו?ה?)הדחה(?![א-ת])", r"\1דחיפה", s))
     data = {k: (strip_templates(plural_address(v)) if k in CITED_PARTS else v) for k, v in data.items()}

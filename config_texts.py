@@ -21,7 +21,7 @@ CONTACT_DIRECTORY = [
         "link": "https://www.gov.il/he/departments/units/regularization-and-enforcement",
     },
     {
-        "keywords": ["רשות להגנת הצרכן", "רשות הגנת הצרכן"],
+        "keywords": ["רשות להגנת הצרכן", "רשות הגנת הצרכן", "ועדה להגנת הצרכן"],
         "label": "הרשות להגנת הצרכן ולסחר הוגן",
         "link": "https://www.gov.il/he/service/filing_a_complaint_to_fair_trade_authority",
     },
