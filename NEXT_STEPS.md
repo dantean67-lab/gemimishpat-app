@@ -1,6 +1,6 @@
 # Stage 3.6 (branch `stage-3.6`): live-tested, NOT passed, not merged
 
-Live-tested on 2026-12-24: 6 answer runs, then 3 more on the finished code. **Do not merge into `main`**: Q2 failed again. 131 offline unit tests pass, none of them uses the network.
+Live-tested on 2026-12-24: runs 1 to 9, then runs 10 to 13 after the fixes below. **Do not merge into `main`**: Q2 failed again (run 10). 150 offline unit tests pass, none of them uses the network.
 
 | Run | Question | Result |
 |---|---|---|
@@ -29,14 +29,34 @@ What the fixes had been checked with before runs 7 to 9:
 - Q2: only a retrieval run, without an answer. All 5 sources came back (24 as "depends").
 - Q3: run 6 was live on the current retrieval and check. The body's name was fixed after it.
 
+Runs 10 to 13 (4 answer runs, the spare used once for a technical failure):
+
+| Run | Commit | Question | Result |
+|---|---|---|---|
+| 10 | `30a94e3` | Q2 | **failed**: cited only 2א and 40א. 24 was rejected by the section check; 20 and 22 were given to the answer model, which did not use them and said that the hours are not in the sources |
+| 11 | `45a5904` | Q1 | no answer (technical): the reply hit the token cap, and the second try met a 3-second rate limit that was not waited out |
+| 12 | `45a5904` | Q3 | met the criteria; one flaw, see below |
+| 13 | `1501524` | Q1 (spare) | met the criteria; it starts with the misspelt word "ההדחיפה" |
+
+## What changed before and during runs 10 to 13
+
+- **Rejecting a section needs a quote.** A section tied to a sub-question (by `anchor_sections` or the reranker) is "does_not_apply" only if the new field `contradicts` holds at most 6 words that are literally in the question. Otherwise it is "depends". Code also refuses a quoted age that a rule in the section covers (`covers_age`): "בן 15" cannot reject 2א, 20 or 24. The one exception is unchanged: a general rule that another section overrides ("על אף האמור בסעיף 2") is still dropped by code.
+- **Why 24 was rejected in run 10** (and probably in run 3): `focus_text` cut out its one-line rule, "(א) נער לא יועסק ולא ירכול בלילה", so the check saw only the lines for ages 16 and up. A short (א) is now always kept. Run 10's saved reply, replayed on the fixed code, keeps all 5 sources. **Q2 has not been run live since this fix.**
+- **"מה לא בטוח"**: lines stay separate when a sentence is removed. A sentence such as "אם לא, …" stays on the line of what it answers and is dropped with it.
+- **Copy of the charge cancellation (14ה(א)(1))**: `fix_charge_copy` cuts it wherever it is said as the user's task; as the seller's duty it stays.
+- `uncite_advice` matches "עורך דין".
+- `retry_once` waits out a short rate limit that follows a cut-off reply.
+- "הדיפה" is deliberately not replaced: it is a real legal word (34י, "להדוף תקיפה").
+
 ## To do next
 
-- [ ] **Q2: the section check is unstable.** Run 3 rejected 20 and 24, run 8 rejected 2א, and a retrieval-only run in between accepted all five. A section that a sub-question depends on needs protection from a single wrong "does_not_apply". This changes the applicability check, which stage 3.6 was told not to touch.
-- [ ] Q3: after the check removed a sentence from "מה לא בטוח", its lines were joined into one and a fragment stayed ("אם לא, ייתכן שהזכות לביטול פגה").
-- [ ] Q3: a correction by the check added "ולמסור עותק מהודעת ביטול החיוב". 14ה should be read to see if that applies to this purchase.
-- [ ] `uncite_advice` misses "עורך דין": its pattern has כ and not ך, so such a step can keep a citation.
-- [ ] Q1: the model wrote "ההדיפה" for "הדחיפה"; only "ההדחה" is corrected.
+- [ ] **Q2: the answer model can ignore sources it was given** (run 10: 20 and 22). The page then said "לא מצאתי ... שעות עבודה ביום ובשבוע", which was false: section 20 was a fitting source, and the section check had said that it states the rule. Idea: when the section check says that a section states a sub-question's rule and the answer does not cite it, ask once more or add the rule by code, and never show "לא מצאתי" for it.
+- [ ] Q3: the faithfulness check removed the most useful step, "להודיע למוכר על הפגם ולבקש ביטול העסקה בתוך ארבעה עשר ימים" [14ג, 15], as "not_supported". The steps then start after the cancellation. The short answer still gives the right and the 14 days.
+- [ ] Q1: the quote rule keeps more sections. In run 11 the reranker tied 380 (needs an injury) and 34יז to sub-questions; the check rejected both without a quote, so they stayed as "depends". That made the prompt longer, in the run whose reply was cut off. Consider letting a missing injury count as a reason.
+- [ ] Q1: the model misspells "הדחיפה" ("ההדיפה", "ההדחיפה").
 - [ ] Then live runs of Q1, Q2 and Q3, 65 seconds apart. Q2 must have sources 2א, 20, 22, 24, 40א and say that no section with the youth pay rate was found.
+
+Requests left after run 13: gpt-oss-20b 47, gpt-oss-120b 94, Qwen 80 (of 100 each).
 
 ## Faithfulness check (`faithfulness.py`)
 
