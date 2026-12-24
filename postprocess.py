@@ -228,9 +228,10 @@ def read_section_check(raw, sources: list, question: str = "") -> dict:
         if status == "applies" and not _items(item.get("facts")) and not states:
             status = "depends"
         if status == "does_not_apply" and valid[int(m[0])].get("answers"):
+            main = valid[int(m[0])].get("anchor")
             quote = item.get("contradicts")
             covered = set(map(str, valid[int(m[0])].get("ages_covered") or [])) & set(re.findall(r"\d+", str(quote)))
-            if _items(item.get("missing")) or covered or not is_quoted(quote, question):
+            if _items(item.get("missing")) or main and (covered or not is_quoted(quote, question)):
                 status = "depends"
                 states = states or valid[int(m[0])]["answers"]
         out[int(m[0])] = {
@@ -354,26 +355,63 @@ def _can_state(question: str, text: str) -> bool:
     return True
 
 
-def read_covered(raw) -> dict:
-    """{sub-question number: [source numbers]} from the answer model's "covered" field."""
-    out = {}
-    for key, value in raw.items() if isinstance(raw, dict) else []:
-        if re.search(r"\d+", str(key)):
-            values = value if isinstance(value, list) else [value]
-            out[int(re.search(r"\d+", str(key))[0])] = [int(n) for v in values for n in re.findall(r"\d+", str(v))]
-    return out
-
-
-def uncovered_questions(sub_questions: list, unanswered: list, covered: dict, texts: dict) -> list:
-    """The sub-questions whose rule no fitting section states. The reranker saw only titles;
-    the answer model read the sections, so its verdict decides, when it gave one.
-    texts: {n: text} of the sections that fit."""
-    if not covered:
-        return list(unanswered)
+def uncovered_questions(sub_questions: list, sources: list) -> list:
+    """The sub-questions to which no fitting section is tied. Code decides: the answer model
+    once called a rule missing that it had been given. sources: the sections that fit."""
     return [
         q for i, q in enumerate(sub_questions, 1)
-        if not any(n in texts and _can_state(q, texts[n]) for n in covered.get(i, []))
+        if not any(i in s.get("answers", []) and _can_state(q, s["text"]) for s in sources)
     ]
+
+
+_SAYS_GAP = re.compile(
+    r"(?:מקור(?:ות)?|סעיף|סעיפים|חוק|חוקים)(?![א-ת])[^.]{0,30}?(?<![א-ת])(?:לא|אינם|אינו|אינה|אינן|אין)\s+(?:ב?הם\s+)?"
+    r"(?:מציינ|מציין|מצוינ|מצוין|מפרט|מפורט|קובע|אומר|מופיע|נות[נן]|כולל|מזכיר|מגדיר|כתוב|נמצא|עונ|מידע|פירוט)"
+    r"|(?<![א-ת])(?:לא|אין)\s[^.]{0,40}?ב(?:מקורות|סעיפים)(?![א-ת])|(?<![א-ת])לא (?:נמצא|מצאתי|מצאנו)")
+_PEOPLE_ROOTS = {"נער", "ילד", "קטנ", "קטינ", "צער"}
+
+
+def drop_false_gaps(text, sub_questions: list, uncovered: list) -> str:
+    """Remove a remark that the sources do not state something, when it is closer to a question
+    that a source does cover than to one that is really open."""
+
+    def shared(sentence, question):
+        words = [_roots(w) for w in re.findall(r"[א-ת]{3,}", question)]
+        words = [w for w in words if not w & _PEOPLE_ROOTS]  # "לנער" says nothing about the subject
+        said = set().union(set(), *(_roots(w) for w in re.findall(r"[א-ת]{3,}", sentence)))
+        return sum(bool(w & said) for w in words)
+
+    def fix(s):
+        if not _SAYS_GAP.search(s):
+            return s
+        real = max((shared(s, q) for q in uncovered), default=0)
+        return "" if max((shared(s, q) for q in sub_questions if q not in uncovered), default=0) > real else s
+
+    return _edit_sentences(as_text(text), fix, standalone=True)
+
+
+def add_quoted_rules(result: tuple, rules: list) -> tuple:
+    """The last step on the page. rules: [(source, [verbatim parts])] for sections that answer a
+    sub-question; each one that the answer does not cite is quoted at the end of "מה החוק אומר"."""
+    data, cited, uncited, words = result
+    known = {(s["law_title"], s["section_label"]) for s in cited}
+    added, lines = [], []
+    for source, parts in rules:
+        key = source["law_title"], source["section_label"]
+        if key in known:
+            continue
+        known.add(key)
+        added.append({**source, "n": len(cited) + len(added) + 1})
+        quotes = ", ".join('"' + re.sub(r"\s*\n\s*", " ", part) + '"' for part in parts)
+        lines.append(T.QUOTED_RULE.format(section=source["section_label"], law=source["law_title"], quote=quotes, n=added[-1]["n"]))
+    if not added:
+        return result
+    data = {**data, "law_explanation": "\n".join(filter(None, [as_text(data.get("law_explanation")), *lines]))}
+    data, cited, dropped = renumber_citations(data, [*cited, *added])
+    new = {(s["law_title"], s["section_label"]) for s in added}
+    return data, cited, dropped + [s for s in uncited if (s["law_title"], s["section_label"]) not in new], words
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -734,6 +772,31 @@ def fix_charge_copy(data: dict) -> dict:
     return {**out, "people": people, "steps": [s for s in steps if s]}
 
 
+# ---------------------------------------------------------------------------
+# A step that the check doubts keeps its action, without the details
+# ---------------------------------------------------------------------------
+def _amount_pattern() -> re.Pattern:
+    words = "|".join(sorted(map(re.escape, _WORDS), key=len, reverse=True))
+    units = "|".join(sorted(map(re.escape, _UNITS), key=len, reverse=True))
+    number = rf"(?:[בלמכ]?[-־]?\d+(?:[.,]\d+)*|[ושהבלמכ]{{0,2}}(?:{words})(?:\s+(?:ו?(?:{words})|עשר|עשרה))?)"
+    lead = (r"(?:(?:ו?ב?תוך|עד|לא יאוחר מ|לפני|אחרי|לאחר|כעבור|במשך|בסך|בסכום|בגובה|בשיעור|של|מעל|לפחות)(?:\s+|(?<=מ)[-־]?)){0,3}")
+    tail = (r"(?:\s+(?:לפחות|לכל היותר|עסקים))?(?:\s+(?:מ(?:יום|היום|מועד|המועד|תאריך|רגע|הרגע|אז|קבלת|מחיר)|אחרי|לאחר)(?![א-ת])[^,.;]*?(?=\s+ול|[,.;]|\s*$))?")
+    return re.compile(
+        rf"(?:,?\s+|^)(?<![א-ת]){lead}(?:{number}\s*ה?(?:{units})(?![א-ת])|[בלמ]?(?:{'|'.join(_PAIRS)})(?![א-ת])|(?<=תוך )(?:יום|שבוע|חודש|שנה|שעה)(?![א-ת])){tail}")
+
+
+_AMOUNT = _amount_pattern()
+
+
+def bare_action(step: str) -> str:
+    """"לבטל בתוך 14 ימים מיום הקבלה [1]" -> "לבטל". The age of 12 stays: it is a verified fact,
+    and without it the condition would turn into a claim about every child."""
+    text = _AMOUNT.sub(lambda m: m[0] if (12.0, "שנה") in quantities(m[0]) else "", CITE.sub("", step))
+    text = re.sub(r"(?<!גיל )(?<!בן )(?<!בת )(?<![\d.,⁄])\d+(?:[.,]\d+)*(?!\d)\s*", "", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"[ \t]{2,}", " ", text))
+    return text.strip(" ,;")
+
+
 def finish(data: dict, sources: list, question: str) -> dict:
     """The rules that must hold for whatever is shown, so they run again after the
     faithfulness check has changed the text. Renumbering comes after this."""
@@ -744,6 +807,7 @@ def finish(data: dict, sources: list, question: str) -> dict:
     data = _map_strings(data, fix_body_name)
     if "דחף" in question:  # a slip the model makes: "dismissal" for "push"
         data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])(ו?ה?)הדחה(?![א-ת])", r"\1דחיפה", s))
+    data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])ההדחיפה(?![א-ת])", "הדחיפה", s))  # a doubled letter
     data = {k: (strip_templates(plural_address(v)) if k in CITED_PARTS else v) for k, v in data.items()}
     data["steps"] = [s for s in uncite_advice(data.get("steps") or []) if s]
     data["short_answer"] = limit_citations(as_text(data.get("short_answer")))

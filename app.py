@@ -723,7 +723,6 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
     """
     sources, plan = retrieval["sources"], retrieval["plan"]
     check = retrieval.get("check") or {}
-    covered = P.read_covered(data.get("covered"))
     data = {k: v for k, v in data.items() if k != "covered"}
     data, _ = apply_section_refs(data, sources)
     data, _ = apply_citations(data, {s["n"] for s in sources})
@@ -753,8 +752,9 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
         }
         data = P.require_quantity_sources(data, usable, question)
         check = {n: {**c, "missing": clean(c["missing"])} for n, c in check.items()}
-        unanswered = P.uncovered_questions(plan.get("sub_questions", []), retrieval["unanswered"], covered, usable)
         fitting = [s for s in sources if s["n"] in usable]
+        unanswered = P.uncovered_questions(plan.get("sub_questions", []), fitting) if check else retrieval["unanswered"]
+        data["uncertainty"] = P.drop_false_gaps(data["uncertainty"], plan.get("sub_questions", []), unanswered)
         data["uncertainty"] = P.compose_uncertainty(
             data["uncertainty"], clean(P.key_unknowns(plan, fitting, question)), check, clean(unanswered))
         words = clean(plan.get("search_words", []))
@@ -762,6 +762,29 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
     # Last: the steps above may remove a citation, and that must not leave a gap.
     data, cited, uncited = P.renumber_citations(data, sources)
     return data, cited, uncited, words
+
+
+def rules_to_quote(retrieval: dict, question: str) -> list:
+    """[(source, verbatim parts)] for the fitting sections that must appear in the answer: the main
+    section of every sub-question, or the first one tied to it when the main one does not fit."""
+    check = retrieval.get("check") or {}
+    fitting = [s for s in retrieval["sources"] if check.get(s["n"], {}).get("status") in ("applies", "depends")]
+    needed = []
+    for i in range(1, len(retrieval["plan"].get("sub_questions", [])) + 1):
+        tied = [s for s in fitting if i in s.get("answers", [])]
+        needed += [s for s in [s for s in tied if i in s.get("anchor", [])] or tied[:1] if s not in needed]
+    ages = W.mentioned_ages(question)
+    return [(s, W.main_rule(s, ages)) for s in needed]
+
+
+def complete_answer(data: dict, retrieval: dict, self_harm: bool, question: str) -> tuple:
+    """Everything between the model's JSON and render_answer. The quotes come last, so that they
+    also make up for a citation that the check removed, and nothing edits the law's words."""
+    result = finalize_answer(data, retrieval, self_harm, question)
+    result = F.verify_answer(result, question, retrieval["plan"].get("people", []))
+    if self_harm or not (P.as_text(result[0].get("law_explanation")) or result[0]["steps"]):
+        return result
+    return P.add_quoted_rules(result, rules_to_quote(retrieval, question))
 
 
 def _as_list(value) -> list:
@@ -976,9 +999,8 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             if raw is not None:
                 data = parse_answer(raw)
                 if data is not None:
-                    result = finalize_answer(data, retrieval, flags["self_harm"], q)
                     with st.spinner("🔍 בודק את התשובה מול נוסח החוק..."):
-                        result = F.verify_answer(result, q, retrieval["plan"].get("people", []))
+                        result = complete_answer(data, retrieval, flags["self_harm"], q)
                     render_answer(*result)
                 elif raw.strip():
                     text = clean_citations(P.strip_urls(strip_phones(raw)[0]), {s["n"] for s in usable})[0]

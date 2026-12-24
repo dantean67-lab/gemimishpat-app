@@ -70,6 +70,10 @@ KOLZCHUT_LABEL = "לקריאה נוספת — חיפוש בכל זכות:"
 # Added by code to "מה לא בטוח" for a practical question with no matching section.
 UNANSWERED_LINE = "לא מצאתי בספר החוקים הפתוח סעיף שעונה על: {q}"
 
+# Added by code to "מה החוק אומר" when the answer does not cite a section that answers one of the
+# practical questions. {quote} is the law's own text.
+QUOTED_RULE = "לפי {section} ב{law}: {quote} [{n}]"
+
 # Added by code to "מה לא בטוח" for a fact that the story does not give; {q} starts with "אם" or
 # a question word.
 UNKNOWN_LINE = "לא כתוב {q}"

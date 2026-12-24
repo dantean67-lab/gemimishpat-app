@@ -109,7 +109,7 @@ class Faithfulness(unittest.TestCase):
 
     def test_page_checks_the_answer(self):
         with open(app.__file__, encoding="utf-8") as f:
-            self.assertRegex(f.read(), r"F\.verify_answer\(result, q, ")
+            self.assertRegex(f.read(), r"result = complete_answer\(data, retrieval, flags\[.self_harm.\], q\)\n\s+render_answer\(\*result\)")
 
 
 class Units(unittest.TestCase):
@@ -345,7 +345,7 @@ class RejectionNeedsAQuote(unittest.TestCase):
 
     def statuses(self, sections, rejected, question=Q2):
         """sections: {number: text}, all tied to a sub-question. rejected: {number: quote}."""
-        chosen = [{**src(i, law=YOUTH, num=num, text=text), "answers": [i]} for i, (num, text) in enumerate(sections.items(), 1)]
+        chosen = [{**src(i, law=YOUTH, num=num, text=text), "answers": [i], "anchor": [i]} for i, (num, text) in enumerate(sections.items(), 1)]
         reply = {"sections": [
             {"id": s["n"], "status": "does_not_apply", "facts": "", "missing": [], "states": [], "contradicts": rejected[s["section_number"]]}
             if s["section_number"] in rejected else {"id": s["n"], "status": "applies", "facts": "בן 15", "states": [s["n"]]} for s in chosen]}
@@ -386,6 +386,29 @@ class RejectionNeedsAQuote(unittest.TestCase):
     def test_a_section_tied_to_nothing_needs_no_quote(self):
         entry = [{"id": 1, "status": "does_not_apply", "facts": "", "missing": [], "states": []}]
         self.assertEqual(P.read_section_check(entry, [src(1)], Q2)[1]["status"], "does_not_apply")
+
+    def test_a_side_section_follows_the_verdict(self):
+        """Live run 11: 380 and 34יז were tied to a sub-question that has a better section."""
+        entry = [{"id": 1, "status": "does_not_apply", "facts": "", "missing": [], "states": [], "contradicts": ""}]
+        for more, want in (({"anchor": [1]}, "depends"), ({}, "does_not_apply")):
+            self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [1], **more}], Q2)[1]["status"], want)
+
+    def test_one_main_section_for_each_question(self):
+        listed = {"A378": src(1, num="378", title="תקיפה – מהי"), "A380": src(2, num="380"), "A9": src(3, num="9"), "A8": src(4, num="8")}
+        ranking = [("A380", [1]), ("A378", [1]), ("A9", [2]), ("A8", [2])]
+        with mock.patch.object(W, "rerank_message", return_value=("", listed)), mock.patch.object(W, "_rerank_cached", return_value=ranking):
+            chosen, _ = W.rerank_candidates("ש", list(listed.values()), ["מה נחשב תקיפה", "שאלה אחרת"])
+        self.assertEqual({s["section_number"]: s.get("anchor") for s in chosen}, {"378": [1], "380": [], "9": [2], "8": []})
+
+    def test_at_most_six_sections_and_the_main_ones_first(self):
+        chosen = [{**src(i), "answers": [1] if i in (3, 8) else [], "anchor": [1] if i == 8 else []} for i in range(1, 9)]
+        reply = {"sections": [{"id": i, "status": "applies", "facts": "עובדה", "states": [1]} for i in range(1, 9)]}
+        W._check_cached.clear()
+        for result in (json.dumps(reply), "{}"):
+            with mock.patch.object(W.llm, "chat_json", return_value=result), mock.patch.object(W, "fetch_law_sections", return_value=[]):
+                sources, check = W.check_sections("ש", chosen, ["א"])
+            sent = [s["section_number"] for s in W.fitting_sources({"sources": sources, "check": check})]
+            self.assertEqual(sent, ["1", "2", "3", "4", "5", "8"])
 
     def test_the_check_is_asked_for_the_quote(self):
         self.assertIn('"contradicts"', W.CHECK_PROMPT)
@@ -463,6 +486,115 @@ class ChargeCancellationCopy(unittest.TestCase):
         duty = f"חייב להחזיר את הכסף ולמסור {self.COPY} [1]"
         got = self.finish(people=[{"who": "המוכר", "legal_position": duty}, {"who": "אתם", "legal_position": f"רשאים לבטל ולמסור {self.COPY} [1]"}])
         self.assertEqual([p["legal_position"] for p in got["people"]], [duty, "רשאים לבטל [1]"])
+
+
+S20_FULL = ("(א) לא יועסק נער יותר משמונה שעות עבודה ליום וארבעים שעות עבודה לשבוע.\n(א1) על אף הוראות סעיף קטן (א), יכול שיועסק צעיר עד תשע שעות ליום עבודה.\n"
+            "(ב) ביום שלפני חג לא יועסק נער יותר משבע שעות עבודה.\n(ג) ”שעות עבודה“ פירושו – הזמן שבו עומד הנער לרשות העבודה.")
+S22_FULL = "(א) הועסק נער שש שעות עבודה ליום, תופסק עבודתו למנוחה, 3⁄4 שעה לפחות.\n(ב) ההפסקה לא תעלה על שלוש שעות."
+S24_FULL = "(א) נער לא יועסק ולא ירכול בלילה.\n(ב) בסעיף זה, ”לילה“, לגבי ילד וצעיר – פרק זמן של 12 שעות שבין 20:00 ובין 08:00.\n(ג) רואים נער כמועסק."
+S40A = "העסקת נער בניגוד להוראות חוק זה אינה פוטרת את המעסיק מתשלום שכר העבודה"
+
+
+class CoverageByCode(unittest.TestCase):
+    """Live run 10: the answer model got 20 and 22, did not use them, and said they do not exist."""
+
+    SUBS = ["גיל עבודה מותר בחופשה", "שעות עבודה ביום ובשבוע", "הפסקות ומנוחה", "עבודה בלילה", "תשלום שכר לנוער וגובה השכר"]
+    PAY = T.UNANSWERED_LINE.format(q="תשלום שכר לנוער וגובה השכר")
+
+    def answer(self, status="applies", verdicts=(), **data):
+        texts = {"2א": S2A, "20": S20_FULL, "22": S22_FULL, "24": S24_FULL, "40א": S40A}
+        sources = [{**src(i, law=YOUTH, num=num, text=text), "answers": [i], "anchor": [i]} for i, (num, text) in enumerate(texts.items(), 1)]
+        found = retrieval(sources, sub_questions=self.SUBS, people=[])
+        found["check"] = {s["n"]: {"status": status if s["n"] in (2, 3) else "applies", "missing": [], "states": []} for s in sources}
+        given = {"short_answer": "כן, מותר בעבודה קלה [1].", "law_explanation": "מותר להעסיק בעבודה קלה [1]. אסור בלילה [4]. השכר מגיע בכל מקרה [5].",
+                 "steps": ["לוודא שהעבודה קלה"], "people": [], "covered": {"1": [1], "2": [], "3": [], "4": [4], "5": [5]}, "uncertainty": "", **data}
+        F._ask.clear()
+        with mock.patch.object(W, "fetch_law_sections", return_value=[*sources, YOUTH_TERMS]), \
+             mock.patch.object(F.llm, "chat_json", return_value=json.dumps({"results": list(verdicts) or [{"id": 1, "status": "supported"}]})):
+            return app.complete_answer(given, found, False, Q2)
+
+    def test_received_but_not_cited_is_quoted(self):
+        for status in ("applies", "depends"):
+            data, cited, uncited, _ = self.answer(status, uncertainty="המקורות אינם מציינים במדויק את מספר השעות המקסימלי המותר לנער בן 15 בחופשה, ולכן יש לבדוק\nלא כתוב אם העבודה קשה")
+            lines = data["law_explanation"].split("\n")
+            blocks = S20_FULL.split("\n")
+            self.assertEqual(lines[1:], [f'לפי סעיף 20 בחוק עבודת הנוער: "{blocks[0]}", "{blocks[3]}" [4]',
+                                         f'לפי סעיף 22 בחוק עבודת הנוער: "{S22_FULL.splitlines()[0]}" [5]'])
+            self.assertEqual([s["section_number"] for s in cited], ["2א", "24", "40א", "20", "22"])
+            self.assertEqual([s["n"] for s in cited], [1, 2, 3, 4, 5])
+            self.assertEqual(uncited, [])
+            self.assertEqual(data["uncertainty"].split("\n"), ["לא כתוב אם העבודה קשה", self.PAY])
+
+    def test_a_defined_term_brings_its_definition(self):
+        data, *_ = self.answer(law_explanation="מותר [1]. עד 8 שעות [2]. הפסקה [3]. שכר [5].")
+        a, b, _ = S24_FULL.split("\n")
+        self.assertEqual(data["law_explanation"].split("\n")[1:], [f'לפי סעיף 24 בחוק עבודת הנוער: "{a}", "{b}" [5]'])
+
+    def test_everything_cited_adds_nothing(self):
+        text = "מותר [1]. עד 8 שעות [2]. הפסקה [3]. אסור בלילה [4]. שכר [5]."
+        self.assertEqual(self.answer(law_explanation=text)[0]["law_explanation"], text)
+
+    def test_a_citation_removed_by_the_check_is_made_up_for(self):
+        data, cited, *_ = self.answer(law_explanation="מותר [1]. עד 8 שעות [2]. הפסקה [3]. אסור תמיד [4]. שכר [5].",
+                                      verdicts=[{"id": 4, "status": "not_supported"}])
+        self.assertNotIn("אסור תמיד", data["law_explanation"])
+        self.assertIn('לפי סעיף 24 בחוק עבודת הנוער: "', data["law_explanation"])
+        self.assertEqual(len(cited), 5)
+
+    def test_the_exact_false_line_of_run_10(self):
+        subs = ["גיל עבודה מותר", "שעות עבודה ביום ובשבוע", "עבודה בלילה", "הפסקות ומנוחה", "תשלום שכר לנוער וגובה השכר"]
+        line = ("המקורות אינם מציינים במדויק את מספר השעות המקסימלי המותר לנער בן 15 בחופשה, "
+                "ולכן יש לבדוק את התקנות הרלוונטיות של השר")
+        self.assertEqual(P.drop_false_gaps(line, subs, subs[-1:]), "")
+        self.assertEqual(P.drop_false_gaps(line, subs, [subs[1], subs[-1]]), line)
+
+    def test_a_line_about_a_real_gap_stays(self):
+        gap = "המקורות אינם מציינים את גובה השכר לנוער"
+        self.assertIn(gap, self.answer(uncertainty=gap)[0]["uncertainty"])
+
+    def test_refusal_and_failed_check_get_no_quotes(self):
+        self.assertEqual(self.answer(short_answer="לא אוכל לעזור.", law_explanation="", steps=[])[0]["law_explanation"], "")
+        sources = [{**src(1, text="כלל"), "answers": [1], "anchor": [1]}]
+        with mock.patch.object(F.llm, "chat_json", side_effect=F.llm.GroqFailed()):
+            data, *_ = app.complete_answer({"law_explanation": "א"}, retrieval(sources, sub_questions=["ב"], people=[]), False, "ש")
+        self.assertEqual(data["law_explanation"], "א")
+
+    def test_a_rule_for_another_age_is_not_quoted(self):
+        sec = src(1, law=YOUTH, text="(א) צעיר רשאי לעבוד עד 23:00.\n(ב) ילד לא יעבוד אחרי 20:00.")
+        with mock.patch.object(W, "fetch_law_sections", return_value=[sec, YOUTH_TERMS]):
+            self.assertEqual(W.main_rule(sec, [15]), ["(ב) ילד לא יעבוד אחרי 20:00."])
+
+
+class StepsAreNeverDeleted(unittest.TestCase):
+    def steps(self, step, **verdict):
+        F._ask.clear()
+        data = {"short_answer": "", "law_explanation": "אפשר לבטל את העסקה [1].", "steps": [step], "people": [], "who_to_contact": [], "uncertainty": ""}
+        reply = json.dumps({"results": [{"id": 1, "status": "supported"}, {"id": 2, **verdict}]})
+        with mock.patch.object(W, "fetch_law_sections", return_value=[]), mock.patch.object(F.llm, "chat_json", return_value=reply):
+            return F.verify_answer((data, [src(1), src(2)], [], []), Q3)[0]["steps"]
+
+    def test_run_12(self):
+        step = "להודיע למוכר על הפגם ולבקש ביטול העסקה בתוך ארבעה עשר ימים מיום קבלת האוזניות [1][2]"
+        want = ["להודיע למוכר על הפגם ולבקש ביטול העסקה"]
+        self.assertEqual(self.steps(step, status="not_supported"), want)
+        self.assertEqual(self.steps(step, status="partly", corrected="להודיע למוכר [1]"), want)
+        self.assertEqual(self.steps(step, status="supported"), [step])
+
+    def test_numbers_deadlines_and_amounts(self):
+        for given, want in {
+            "לבטל עד 14 ימים מיום קבלת המוצר ולשמור אישור [1]": "לבטל ולשמור אישור",
+            "לדרוש החזר בסך 100 ש\"ח [1]": "לדרוש החזר", "לשלם דמי ביטול של 5% ממחיר המוצר [1]": "לשלם דמי ביטול",
+            "לכתוב למוכר תוך יומיים, ולצרף תמונה [1].": "לכתוב למוכר, ולצרף תמונה.",
+            "לפנות למוכר [2]": "לפנות למוכר",
+            "לברר את הגיל. אם הילד מתחת לגיל 12, לספר זאת [1]": "לברר את הגיל. אם הילד מתחת לגיל 12, לספר זאת",
+        }.items():
+            self.assertEqual(self.steps(given, status="not_supported"), [want], given)
+
+
+class DoubledLetter(unittest.TestCase):
+    def test_only_the_exact_word(self):
+        got = P.finish({"short_answer": "ההדחיפה והבעיטה הן תקיפה", "law_explanation": "ההדיפה, הדחיפה ומההדחיפה"}, [], "ש")
+        self.assertEqual((got["short_answer"], got["law_explanation"]), ("הדחיפה והבעיטה הן תקיפה", "ההדיפה, הדחיפה ומההדחיפה"))
 
 
 class LawyerAdvice(unittest.TestCase):

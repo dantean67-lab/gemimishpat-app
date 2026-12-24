@@ -47,6 +47,7 @@ MAX_RERANK_TOKENS = 2900   # whole rerank prompt; the Groq free tier is ~8,000 t
 MAX_TITLE_CHARS = 70
 MAX_SECTIONS = 8
 MAX_PER_LAW = 6
+MAX_SENT = 6  # sections that the answer model gets; with more, its reply was cut off
 SECTION_CHARS = 1000
 TOTAL_CHARS = 5000
 LAW_PREFIXES = ("חוק", "פקודת", "תקנות")
@@ -732,8 +733,10 @@ def anchor_sections(ranked: list, listed: list, sub_questions: list) -> list:
     """Make sure that the section whose plain-language title answers a sub-question is
     among the choices. The reranker leaves out a different one on each run, even at
     temperature 0. Only titles in TITLE_HINTS count: their words are chosen to match the
-    questions. Whether such a section fits the facts is still decided by the check."""
-    ranked = [{**s, "answers": list(s.get("answers", []))} for s in ranked]
+    questions. Whether such a section fits the facts is still decided by the check.
+    "anchor" lists the sub-questions of which a section is the main one: the section found here,
+    or the reranker's first choice when there is none."""
+    ranked = [{**s, "answers": list(s.get("answers", [])), "anchor": []} for s in ranked]
     hinted = [
         (s, _token_variants(f"{s['section_title']} {TITLE_HINTS[s['section_title']]}"))
         for s in listed if s["section_title"] in TITLE_HINTS
@@ -751,14 +754,20 @@ def anchor_sections(ranked: list, listed: list, sub_questions: list) -> list:
         sec = hinted[scores.index(best)][0]
         known = next((s for s in first + ranked if _key(s) == _key(sec)), None)
         if known is None:
-            known = {**sec, "answers": []}
+            known = {**sec, "answers": [], "anchor": []}
         else:
             ranked = [s for s in ranked if s is not known]
         if i not in known["answers"]:
             known["answers"].append(i)
+        known["anchor"].append(i)
         if known not in first:
             first.append(known)
-    return first + ranked
+    out = first + ranked
+    for i in range(1, len(sub_questions) + 1):
+        tied = [s for s in out if i in s["answers"]]
+        if tied and not any(i in s["anchor"] for s in tied):
+            tied[0]["anchor"].append(i)
+    return out
 
 
 def _candidate_line(letter: str, sec: dict) -> str:
@@ -979,6 +988,14 @@ def _check_cached(message: str, version: str) -> list:
 LAST_CHECK_ERROR = None  # set when the check failed, so a test run can see why
 
 
+def _most_needed(sections: list) -> list:
+    """The positions of the MAX_SENT sections to send, in their order: the main section of each
+    sub-question first, then others tied to one, then the rest."""
+    by_need = sorted(range(len(sections)), key=lambda i: (
+        not sections[i].get("anchor"), not sections[i].get("answers"), i))
+    return sorted(by_need[:MAX_SENT])
+
+
 def check_sections(question: str, chosen: list, sub_questions: list, about: str = "") -> tuple:
     """Return (numbered sources, check). The sections that fit come first, with their text;
     those that do not fit follow, only to be listed as "also checked". If the check fails,
@@ -999,7 +1016,7 @@ def check_sections(question: str, chosen: list, sub_questions: list, about: str 
             raise ValueError("the section check has no usable entry")
     except Exception as e:
         LAST_CHECK_ERROR = f"{type(e).__name__}: {e}"
-        return budget_sections(chosen, about), {}
+        return budget_sections([chosen[i] for i in _most_needed(chosen)], about), {}
     for s in brief:  # an entry the model skipped: keep the section and the reranker's view of it
         check.setdefault(s["n"], {"status": "depends", "missing": [], "states": list(s.get("answers", []))})
         # An exemption ("לא יישא אדם באחריות…") always hangs on its own conditions.
@@ -1024,7 +1041,10 @@ def check_sections(question: str, chosen: list, sub_questions: list, about: str 
         if check[special]["status"] != "does_not_apply":
             check[general] = {"status": "does_not_apply", "missing": [], "states": []}
     fits = [i for i in range(len(chosen)) if check[i + 1]["status"] != "does_not_apply"]
+    fits = [fits[k] for k in _most_needed([chosen[i] for i in fits])]
     unfit = [i for i in range(len(chosen)) if i not in fits]
+    for i in unfit:  # also one that fits but has no room: nobody may cite what was not sent
+        check[i + 1] = {"status": "does_not_apply", "missing": [], "states": []}
     sources = budget_sections([chosen[i] for i in fits], about)
     sources += [{**brief[i], "n": len(fits) + k} for k, i in enumerate(unfit, 1)]
     return sources, {new: check[old + 1] for new, old in enumerate(fits + unfit, 1)}
@@ -1034,6 +1054,31 @@ def fitting_sources(retrieval: dict) -> list:
     """The sources the answer model may see and cite."""
     check = retrieval.get("check") or {}
     return [s for s in retrieval["sources"] if check.get(s["n"], {}).get("status") != "does_not_apply"]
+
+
+MAX_QUOTE_CHARS = 450
+
+
+def main_rule(source: dict, ages: list) -> list:
+    """The section's own words, never a paraphrase: its first sub-section, and the sub-section
+    that defines a term used there ("לילה"). A first sub-section about another age gives way
+    to the next one."""
+    text = source["text"]
+    try:  # the source may hold only a part of a long section
+        text = next(s["text"] for s in fetch_law_sections(source["law_title"]) if _key(s) == _key(source))
+    except Exception:
+        pass
+    blocks = _blocks(text)
+    usable = [b for b in blocks if not _mark_rules_by_age({**source, "text": b}, ages).startswith("[DOES NOT APPLY")] or blocks
+    rule = usable[0]
+    out = [_trim(rule, MAX_QUOTE_CHARS + 250)]
+    for block in blocks:
+        used = [t for t in re.findall(r"”([^“]{2,30})“(?=,| –| פירוש)", block)
+                if re.search(rf"(?<![א-ת])[ושהבלמכ]{{0,3}}{re.escape(t)}(?![א-ת])", rule)]
+        if block != rule and used:
+            out.append(block if len(block) <= MAX_QUOTE_CHARS else _trim(
+                "\n".join(line for line in block.split("\n") if any(f"”{t}“" in line for t in used)), MAX_QUOTE_CHARS))
+    return out
 
 
 def format_open_conditions(check: dict) -> str:

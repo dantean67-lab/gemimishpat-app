@@ -2,7 +2,7 @@
 
 One request, to a model with a quota of its own, compares the finished answer with the law
 text. A sentence that goes too far is corrected or removed. If the check fails for any
-reason, the answer is shown as it was.
+reason, the answer is shown as it was. A step is never removed: it only loses its details.
 """
 
 import json
@@ -194,9 +194,12 @@ def verify_answer(result: tuple, question: str, people: list = ()) -> tuple:
         log.info("faithfulness: %d checked, %d changed", len(verdicts), len(fixed))
         if not fixed:
             return result
-        steps = {P.as_text(s) for s in data.get("steps") or []}
-        out = P.edit_claims(
-            data, lambda s: P.fix_imperative(fixed[s]) if s in fixed and s in steps else fixed.get(s, s), split_claims)
+        # What a person can do is advice: a step loses its details, never its action.
+        steps = [
+            " ".join(P.bare_action(s) if s in fixed else s for s in split_claims(P.as_text(step)))
+            for step in data.get("steps") or []]
+        out = P.edit_claims({**data, "steps": []}, lambda s: fixed.get(s, s), split_claims)
+        out["steps"] = list(dict.fromkeys(s for s in steps if s))
         out["people"] = P.describe_harmed(out["people"], list(people), cited)
         out = P.finish(out, cited, question)
         out, still_cited, dropped = P.renumber_citations(out, cited)

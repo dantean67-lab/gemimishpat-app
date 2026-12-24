@@ -75,8 +75,9 @@ class SectionCheck(unittest.TestCase):
                          {"status": "depends", "missing": ["האם הנכס התקבל לפני פחות מ-14 ימים"], "states": [2]})
         self.assertEqual(P.read_section_check(entry, [src(1)])[1]["status"], "does_not_apply")
         entry[0].update(missing=[], contradicts="קניתי בחנות")
+        main = {**src(1), "answers": [2], "anchor": [2]}
         for question, want in (("קניתי, בחנות אוזניות", "does_not_apply"), ("הזמנתי אוזניות", "depends")):
-            self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [2]}], question)[1]["status"], want)
+            self.assertEqual(P.read_section_check(entry, [main], question)[1]["status"], want)
 
     def test_age_exemption_is_open_until_an_age_is_given(self):
         sec = {**src(1, num="34ו", text="לא יישא אדם באחריות פלילית בשל מעשה שעשה בטרם מלאו לו שתים עשרה שנים."),
@@ -101,10 +102,11 @@ class SectionCheck(unittest.TestCase):
         self.assertEqual(got.split("\n"), ["לא כתוב אם הכוח היה סביר", "לא ידוע אם התקיפה עדיין נמשכה."])
 
     def test_coverage_needs_a_stated_rule(self):
+        tied = [{**src(i, text=text), "answers": [i]} for i, text in enumerate(("עד 8 שעות ביום", "ט", "ט"), 1)]
         data, *_ = finalize(
             {"section_check": [check(1, "applies"), check(2, "depends"), check(3, "does_not_apply")],
-             "covered": {"1": [1], "2": [], "3": [3]}, "law_explanation": "א [1]. ב [2]."},
-            retrieval([src(1, text="עד 8 שעות ביום"), src(2), src(3)], sub_questions=["שעות", "גובה השכר", "היתר"]))
+             "covered": {"1": [], "2": [2], "3": [3]}, "law_explanation": "א [1]. ב [2]."},
+            retrieval(tied, sub_questions=["שעות", "גובה השכר", "היתר"]))
         self.assertNotIn("שעות", data["uncertainty"])
         self.assertIn(T.UNANSWERED_LINE.format(q="גובה השכר"), data["uncertainty"])
         self.assertIn(T.UNANSWERED_LINE.format(q="היתר"), data["uncertainty"])
@@ -117,13 +119,13 @@ class SectionCheck(unittest.TestCase):
         self.assertIn("[1]", W.format_open_conditions(got))
 
     def test_without_a_check_the_reranker_decides(self):
-        self.assertEqual(P.uncovered_questions(["א", "ב"], ["ב"], {}, {}), ["ב"])
+        data, *_ = app.finalize_answer({"law_explanation": "א"}, retrieval([src(1)], sub_questions=["אחת", "שתיים"], unanswered=["שתיים"]))
+        self.assertEqual(data["uncertainty"], T.UNANSWERED_LINE.format(q="שתיים"))
 
     def test_how_much_needs_a_sum(self):
-        states = {1: [1], 2: [1]}
         questions = ["תשלום שכר לנוער וגובה השכר", "ביטול העסקה ועד מתי"]
-        self.assertEqual(P.uncovered_questions(questions, [], states, {1: "אינה פוטרת מתשלום שכר"}), questions)
-        self.assertEqual(P.uncovered_questions(questions, [], states, {1: "30 שקלים לשעה, תוך 14 ימים"}), [])
+        for text, want in (("אינה פוטרת מתשלום שכר", questions), ("30 שקלים לשעה, תוך 14 ימים", [])):
+            self.assertEqual(P.uncovered_questions(questions, [{**src(1, text=text), "answers": [1, 2]}]), want)
 
 
 DEFENCE = "לא יישא אדם באחריות פלילית למעשה שהיה דרוש באופן מיידי כדי להדוף תקיפה שלא כדין"
