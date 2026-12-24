@@ -331,6 +331,136 @@ class CitationIsNotASubject(unittest.TestCase):
             self.assertEqual(P.fix_citation_wording(given), want)
 
 
+YOUTH = "חוק עבודת הנוער"
+Q2 = "האם מותר להעסיק נער בן 15 בחופש הגדול?"
+YOUTH_TERMS = {**src(99, title="הגדרות"), "text": "”ילד“ – מי שטרם מלאו לו 16 שנה\n”צעיר“ – מי שמלאו לו 16 שנה וטרם מלאו לו 18 שנה\n”נער“ – ילד או צעיר"}
+S2 = "(א) לא יועסק ילד שעדיין לא מלאו לו 15 שנה."
+S2A = "(א) ילד שמלאו לו 14 שנה, מותר להעבידו בתקופת חופשת לימודים רשמית, על אף האמור בסעיף 2, בעבודות קלות"
+S20 = "(א) לא יועסק נער יותר משמונה שעות עבודה ליום וארבעים שעות עבודה לשבוע.\n(א1) יכול שיועסק צעיר עד תשע שעות ליום עבודה"
+S24 = "(א) נער לא יועסק ולא ירכול בלילה.\n(ד)(1) מעסיק רשאי להעסיק צעיר בתקופת חופשת לימודים רשמית עד השעה 01:00"
+
+
+class RejectionNeedsAQuote(unittest.TestCase):
+    """Live runs 3 and 8: one wrong "does_not_apply" took away a section that Q2 depends on."""
+
+    def statuses(self, sections, rejected, question=Q2):
+        """sections: {number: text}, all tied to a sub-question. rejected: {number: quote}."""
+        chosen = [{**src(i, law=YOUTH, num=num, text=text), "answers": [i]} for i, (num, text) in enumerate(sections.items(), 1)]
+        reply = {"sections": [
+            {"id": s["n"], "status": "does_not_apply", "facts": "", "missing": [], "states": [], "contradicts": rejected[s["section_number"]]}
+            if s["section_number"] in rejected else {"id": s["n"], "status": "applies", "facts": "בן 15", "states": [s["n"]]} for s in chosen]}
+        W._check_cached.clear()
+        with mock.patch.object(W.llm, "chat_json", return_value=json.dumps(reply)), \
+             mock.patch.object(W, "fetch_law_sections", return_value=[YOUTH_TERMS]):
+            sources, check = W.check_sections(question, chosen, ["שאלה"] * len(chosen))
+        self.assertIsNone(W.LAST_CHECK_ERROR)
+        return {s["section_number"]: check[s["n"]]["status"] for s in sources}
+
+    def test_run_8_holiday_work_stays(self):
+        for quote in ("", None, "נער בן 14", "עבודה בחופשה", "בן 15"):  # by 2א itself, 15 is old enough
+            self.assertEqual(self.statuses({"2": S2, "2א": S2A}, {"2א": quote}), {"2א": "depends", "2": "does_not_apply"}, quote)
+
+    def test_run_3_hours_and_night_stay(self):
+        for quote in ("", "בן 15"):
+            got = self.statuses({"2א": S2A, "20": S20, "24": S24}, {"20": quote, "24": quote})
+            self.assertEqual(got, {"2א": "applies", "20": "depends", "24": "depends"}, quote)
+
+    def test_true_negative_only_with_the_quote(self):
+        for text in ("לא יועסק אדם בעבודה זו אלא אם מלאו לו 16 שנה", "צעיר רשאי לעבוד עד השעה 23:00"):
+            for quote, want in (("בן 15", "does_not_apply"), ("„בן  15.”", "does_not_apply"), ("", "depends"), ("בן 1", "depends"), ("גיל 15", "depends")):
+                self.assertEqual(self.statuses({"2א": S2A, "30": text}, {"30": quote})["30"], want, (text, quote))
+
+    def test_whole_question_is_not_a_fact(self):
+        self.assertEqual(self.statuses({"2א": S2A, "30": "מלאו לו 16 שנה"}, {"30": Q2})["30"], "depends")
+
+    def test_a_section_tied_to_nothing_needs_no_quote(self):
+        entry = [{"id": 1, "status": "does_not_apply", "facts": "", "missing": [], "states": []}]
+        self.assertEqual(P.read_section_check(entry, [src(1)], Q2)[1]["status"], "does_not_apply")
+
+    def test_the_check_is_asked_for_the_quote(self):
+        self.assertIn('"contradicts"', W.CHECK_PROMPT)
+
+
+class UncertaintyLines(unittest.TestCase):
+    """Live run 9: the lines were joined and "אם לא, …" stayed without what it answers."""
+
+    FRAGMENT = "אם לא, ייתכן שהזכות לביטול פגה."
+
+    def edit(self, text, removed):
+        return P.edit_claims({"uncertainty": text}, lambda s: "" if s == removed else s)["uncertainty"]
+
+    def test_other_lines_stay_separate_and_the_fragment_goes(self):
+        first, second = "לא כתוב אם המוכר הוא עסק ישראלי", "לא כתוב כמה ימים עברו מאז שקיבלתם את המוצר"
+        doubt = "אפשר לבטל רק בתוך 14 ימים [1]."
+        self.assertEqual(self.edit(f"{first}\n{doubt} {self.FRAGMENT}\n{second}", doubt), f"{first}\n{second}")
+        self.assertEqual(self.edit(f"{first}\n{doubt}\n{second}", doubt), f"{first}\n{second}")
+
+    def test_the_faithfulness_check_keeps_lines(self):
+        F._ask.clear()
+        data = {"short_answer": "", "law_explanation": "אפשר לבטל את העסקה [1].", "steps": [], "people": [], "who_to_contact": [],
+                "uncertainty": f"לא כתוב אם המוכר הוא עסק ישראלי\nאפשר לבטל רק מיד [1]. {self.FRAGMENT}\nלא כתוב אם יש קבלה"}
+        with mock.patch.object(W, "fetch_law_sections", return_value=[]), mock.patch.object(
+                F.llm, "chat_json", return_value='{"results": [{"id": 2, "status": "not_supported"}]}'):
+            got = F.verify_answer((data, [src(1)], [], []), Q3)[0]
+        self.assertEqual(got["uncertainty"], "לא כתוב אם המוכר הוא עסק ישראלי\nלא כתוב אם יש קבלה")
+
+    def test_a_fragment_stays_with_what_it_answers(self):
+        doubt = "לא ברור אם עברו 14 ימים."
+        self.assertEqual(self.edit(f"{doubt} {self.FRAGMENT}", "אחר"), f"{doubt} {self.FRAGMENT}")
+        self.assertEqual(P.compose_uncertainty(f"{doubt} {self.FRAGMENT}", [], {}, []), f"{doubt} {self.FRAGMENT}")
+
+    def test_a_fragment_shares_the_fate_of_its_remark(self):
+        remark = f"לא ידוע אם המוכר הוא עסק ישראלי. {self.FRAGMENT}"
+        self.assertEqual(P.compose_uncertainty(remark, ["אם המוכר הוא עסק ישראלי"], {}, []), remark)
+        got = P.compose_uncertainty("לא ברור אם התקיפה עדיין נמשכה ברגע ההתערבות. אם לא, זו עלולה להיות תקיפה.", [], {1: {"missing": T.DEFENCE_MISSING}}, [])
+        self.assertEqual(got.split("\n"), [P.unknown_line(m) for m in T.DEFENCE_MISSING])
+
+    def test_nothing_that_leans_on_a_missing_line_is_shown(self):
+        for bad in (self.FRAGMENT, "אם כן, מגיע לכם החזר.", "אחרת הזכות פגה.", "במקרה כזה אין החזר.", "לכן אין החזר."):
+            self.assertEqual(P.finish({"uncertainty": f"לא כתוב אם יש קבלה\n{bad}"}, [], Q3)["uncertainty"], "לא כתוב אם יש קבלה", bad)
+        whole = "אם לא היה פגם, ייתכן שתשלמו דמי ביטול."
+        self.assertEqual(P.finish({"uncertainty": whole}, [], Q3)["uncertainty"], whole)
+
+
+class ChargeCancellationCopy(unittest.TestCase):
+    """14ה(א)(1): the dealer returns the money, cancels the charge and gives the consumer a copy."""
+
+    COPY = "עותק מהודעת ביטול החיוב"
+
+    def finish(self, **data):
+        return P.finish({"law_explanation": "", "steps": [], "people": [], **data}, [src(1)], Q3)
+
+    def test_never_a_step_for_the_user(self):
+        for given, want in {f"לבטל את העסקה בכתב ולמסור {self.COPY} [1]": ["לבטל את העסקה בכתב [1]"],
+                            f"להודיע למוכר על הביטול ולמסור לו {self.COPY}": ["להודיע למוכר על הביטול"],
+                            f"למסור למוכר {self.COPY} [1]": [], f"לשלוח {self.COPY}": []}.items():
+            self.assertEqual(self.finish(steps=[given])["steps"], want, given)
+
+    def test_the_seller_may_be_asked_for_it(self):
+        for step in (f"לדרוש מהמוכר להחזיר את הכסף ולמסור לכם {self.COPY} [1]", f"לבקש מהמוכר {self.COPY} [1]",
+                     f"לוודא שהמוכר מחזיר את הכסף ומוסר לכם {self.COPY} [1]"):
+            self.assertEqual(self.finish(steps=[step])["steps"], [step])
+
+    def test_text(self):
+        for text in (f"המוכר חייב להחזיר את הכסף בתוך 14 ימים, לבטל את החיוב ולמסור {self.COPY} [1].",
+                     f"אם הצרכן ביטל, העוסק יבטל את החיוב וימסור לו {self.COPY} [1]."):
+            self.assertEqual(self.finish(law_explanation=text)["law_explanation"], text)
+        got = self.finish(law_explanation=f"הצרכן צריך להודיע על הביטול ולמסור {self.COPY} [1].", short_answer=f"תוכלו לבטל את העסקה ולמסור {self.COPY} [1].")
+        self.assertEqual(got["law_explanation"], "הצרכן צריך להודיע על הביטול [1].")
+        self.assertEqual(got["short_answer"], "תוכלו לבטל את העסקה [1].")
+
+    def test_people(self):
+        duty = f"חייב להחזיר את הכסף ולמסור {self.COPY} [1]"
+        got = self.finish(people=[{"who": "המוכר", "legal_position": duty}, {"who": "אתם", "legal_position": f"רשאים לבטל ולמסור {self.COPY} [1]"}])
+        self.assertEqual([p["legal_position"] for p in got["people"]], [duty, "רשאים לבטל [1]"])
+
+
+class LawyerAdvice(unittest.TestCase):
+    def test_no_citation(self):
+        for who in ("עורך דין", "עורכת דין", "עורכי דין", "עורך־דין", "עורך הדין", 'עו"ד'):
+            self.assertEqual(P.uncite_advice([f"להתייעץ עם {who} [2]"]), [f"להתייעץ עם {who}"])
+
+
 class Network(unittest.TestCase):
     def test_blocked(self):
         with self.assertRaises(AssertionError):

@@ -32,7 +32,7 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 PLANNER_MODEL = "openai/gpt-oss-20b"
-PLANNER_VERSION = "3.6"
+PLANNER_VERSION = "3.6.1"
 STORY_MODEL = "qwen/qwen3.8-27b"  # a quota of its own, shared only with the faithfulness check
 SPLIT_VERSION = "3.0"  # bump when split_sections changes, so cached laws are split again
 
@@ -941,9 +941,10 @@ status:
 - "depends": the facts meet some conditions and others are open: the story does not say. An unknown fact (an age, a date, whether the danger was still there) is ALWAYS "depends", never "does_not_apply". Also a definition, defence, age rule or protection that becomes relevant only if some open fact is true (was the force needed at that moment, is the child under 12, did the employer or seller break a duty).
 - "does_not_apply": the story contradicts a main condition; or the section is about an act that nobody in the story did; or it is about another kind of person, place, deal or harm (defending a home, drunkenness, a purchase of tourism) that the story does not mention. A duty of a parent whose breach endangered a dependent's life or health does not fit just because a parent appears in the story. A section that requires an injury does not fit if no injury is described.
 facts: at most 8 Hebrew words from the user's story that meet its conditions, "" if none.
+contradicts: only for "does_not_apply": the exact words of the question, copied letter by letter (at most 6 words), that contradict a condition of the section, e.g. "בן 15" for a rule that starts at age 16. "" if no words of the question do; a fact that the section allows contradicts nothing.
 missing: only for "depends": 1 or 2 open conditions, each a short Hebrew phrase starting with "האם".
 states: numbers of the sub_questions (not of the sections) whose rule the section's text really gives. One that only mentions the topic, or only says that a right is not cancelled, does not give the rule.
-Return ONLY JSON with one entry for EVERY section: {"sections": [{"id": 1, "status": "...", "facts": "...", "missing": [], "states": [1]}]}"""
+Return ONLY JSON with one entry for EVERY section: {"sections": [{"id": 1, "status": "...", "facts": "...", "contradicts": "", "missing": [], "states": [1]}]}"""
 
 
 @st.cache_data(ttl=DAY, show_spinner=False)
@@ -986,7 +987,8 @@ def check_sections(question: str, chosen: list, sub_questions: list, about: str 
     texts = "\n\n".join(f"[{s['n']}] {s['section_title']}\n{_mark_rules_by_age(s, ages)}" for s in brief)
     try:
         raw = _check_cached(f"question: {question}\n\nsub_questions:\n{subs}\n\nsections:\n{texts}", PLANNER_VERSION)
-        check = P.read_section_check(raw, brief)
+        check = P.read_section_check(
+            raw, [{**s, "ages_covered": ages if covers_age(s, ages) else []} for s in brief], question)
         if not check:
             raise ValueError("the section check has no usable entry")
     except Exception as e:
@@ -1205,6 +1207,21 @@ def _terms_covering(law: str, ages: list) -> dict:
         else:
             covers[term] = any(covers.get(w) for w in re.findall(r"[א-ת]+", meaning))
     return covers
+
+
+def covers_age(sec: dict, ages: list) -> bool:
+    """Does some line of the section speak of a person of one of these ages? Then the age
+    alone cannot be the reason to reject it."""
+    covers = _terms_covering(sec["law_title"], ages) if ages else {}
+    terms = "|".join(re.escape(k) for k, v in covers.items() if v)
+
+    def fits(line):
+        bounds = _AGE_BOUND.findall(line)
+        if bounds:
+            return any(all(age < int(n) if under else age >= int(n) for under, n in bounds) for age in ages)
+        return bool(terms and re.search(rf"(?<![א-ת])[ושהבלמכ]{{0,2}}(?:{terms})(?:ים)?(?![א-ת])", line))
+
+    return any(fits(line) for line in sec["text"].split("\n"))
 
 
 _FRACTION_HOURS = {"1⁄4": "רבע שעה (15 דקות)", "1⁄2": "חצי שעה (30 דקות)", "3⁄4": "שלושת רבעי שעה (45 דקות)"}

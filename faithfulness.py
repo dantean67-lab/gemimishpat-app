@@ -18,7 +18,7 @@ import postprocess as P
 import sources_wikisource as W
 
 MODEL = "qwen/qwen3.8-27b"  # the strongest chat model on the key besides the two gpt-oss ones
-VERSION = "1.1"
+VERSION = "1.2"
 TIMEOUT = 25
 MAX_LAW_CHARS = 6000   # all sections together, about 2,600 tokens
 MAX_SECTION_CHARS = 2000
@@ -36,6 +36,7 @@ Be strict about who has to do what, to whom, under which condition, how much and
 - Making an item available to the seller where it was delivered is NOT sending or returning it.
 - A rule that frees someone from liability never supports the claim that someone is liable.
 - A cost, a right or a condition that the cited text does not mention is not supported (for example delivery costs).
+- What the law tells the dealer (העוסק) to do is never something the reader has to do.
 - What happened in the user's story needs no source.
 GENERAL FACTS that are also true: """ + " ".join(T.VERIFIED_FACTS) + """
 corrected: only for "partly": the sentence in simple Hebrew, keeping only what the cited sections say, with the same [n]. Never drop a condition that the sections or the general facts do support. Address the reader in the plural (אתם). No new facts, no section numbers.
@@ -45,11 +46,14 @@ Return ONLY JSON with one entry for EVERY sentence: {"results": [{"id": 1, "stat
 def split_claims(text: str) -> list:
     """Sentences, where a part before a semicolon stays with the citation that follows it."""
     out = []
-    for s in P.split_sentences(text):
-        if out and out[-1].endswith(";") and not P.CITE.search(out[-1]):
-            out[-1] += " " + s
-        else:
-            out.append(s)
+    for line in P.split_lines(text):
+        parts = []
+        for s in P.split_sentences(line):
+            if parts and parts[-1].endswith(";") and not P.CITE.search(parts[-1]):
+                parts[-1] += " " + s
+            else:
+                parts.append(s)
+        out += parts
     return out
 
 

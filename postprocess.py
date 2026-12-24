@@ -117,16 +117,33 @@ def split_sentences(text: str) -> list:
     return [s.strip() for s in _SENTENCE.findall(text) if s.strip()]
 
 
-def _edit_sentences(value, fn, split=None):
-    """Rebuild every string from fn(sentence); an empty result drops the sentence. Strings
-    in which nothing changed are returned as they were."""
+def split_lines(text: str) -> list:
+    """The lines of a text; a citation at the start of a line belongs to the line before it."""
+    return [line for line in re.sub(r"\s*\n\s*(?=\[\d+\])", " ", text).split("\n") if line.strip()]
+
+
+# "If not, …", "in that case …": means nothing without the sentence before it.
+_LEANS = re.compile(
+    r"ו?(?:(?:אם|במידה ש?ו?) ?(?:לא|כן)(?:\s*[,:–—]|\s+-|\s+ייתכן)|(?:אחרת|לכן|על כן|אז|גם אז|אבל|אך|אולם|עם זאת|לעומת זאת|מצד שני"
+    r"|(?:במקרה|במצב) (?:כזה|זה|הזה))(?![א-ת]))")
+
+
+def _edit_sentences(value, fn, split=None, standalone=False):
+    """Rebuild every string from fn(sentence), line by line; an empty result drops the
+    sentence. Strings in which nothing changed are returned as they were. standalone: also drop
+    a sentence that leans on one before it in its line, when that one is not there."""
 
     def edit(text):
-        before = (split or split_sentences)(text)
-        after = [fn(s) for s in before]
-        if after == before:
-            return text
-        return re.sub(r"\s*;$", ".", " ".join(s for s in after if s))
+        changed, lines = False, []
+        for line in split_lines(text):
+            kept, before = [], ""
+            for s in (split or split_sentences)(line):
+                before = "" if standalone and not before and _LEANS.match(fn(s)) else fn(s)
+                changed = changed or before != s
+                if before:
+                    kept.append(before)
+            lines.append(re.sub(r"\s*;$", ".", " ".join(kept)))
+        return "\n".join(line for line in lines if line) if changed else text
 
     return _map_strings(value, edit)
 
@@ -141,7 +158,7 @@ def edit_claims(data: dict, fn, split=None) -> dict:
     out = dict(data)
     for key in CLAIM_PARTS:
         if key in out:
-            out[key] = _edit_sentences(out[key], fn, split)
+            out[key] = _edit_sentences(out[key], fn, split, standalone=key == "uncertainty")
     out["steps"] = [s for s in out.get("steps") or [] if s]
     people = []
     for p in out.get("people") or []:
@@ -171,13 +188,31 @@ def _items(value) -> list:
     return [s.strip(" .") for s in _strings(value) if not _NOTHING.match(s.strip(" ."))]
 
 
-def read_section_check(raw, sources: list) -> dict:
+MAX_QUOTE_WORDS = 6
+
+
+def _plain(text) -> str:
+    return " ".join(re.findall(r"[א-ת\d]+", str(text or "")))
+
+
+def is_quoted(quote, question: str) -> bool:
+    """Are these words in the question, letter by letter? Spaces and punctuation do not count.
+    A quote of nearly everything points at no fact."""
+    quote = _plain(quote)
+    return bool(quote) and len(quote.split()) <= MAX_QUOTE_WORDS and bool(
+        re.search(rf"(?<!\d){re.escape(quote)}(?![א-ת\d])", _plain(question)))
+
+
+def read_section_check(raw, sources: list, question: str = "") -> dict:
     """{source number: {"status", "missing": [...], "states": [sub-question numbers]}}.
 
     Only "does_not_apply" removes a section: an unknown fact never does. A section said to
     apply that matches no fact and answers no practical question is at most conditional. One
-    that the reranker chose for a practical question and that was rejected while open
-    conditions were listed is conditional too: the reason was an unknown fact."""
+    tied to a practical question ("answers") is rejected only with a quote from the question that
+    contradicts it. Without one, or while open conditions are listed, it is conditional: the
+    model is not steady enough to take away such a section on its word alone.
+    "ages_covered" in a source: ages from the question that its rules do cover, so that quoting
+    such an age contradicts nothing."""
     valid = {s["n"]: s for s in sources}
     out = {}
     for item in raw if isinstance(raw, list) else []:
@@ -192,9 +227,12 @@ def read_section_check(raw, sources: list) -> dict:
             states = valid[int(m[0])].get("answers")
         if status == "applies" and not _items(item.get("facts")) and not states:
             status = "depends"
-        if status == "does_not_apply" and valid[int(m[0])].get("answers") and _items(item.get("missing")):
-            status = "depends"
-            states = states or valid[int(m[0])]["answers"]
+        if status == "does_not_apply" and valid[int(m[0])].get("answers"):
+            quote = item.get("contradicts")
+            covered = set(map(str, valid[int(m[0])].get("ages_covered") or [])) & set(re.findall(r"\d+", str(quote)))
+            if _items(item.get("missing")) or covered or not is_quoted(quote, question):
+                status = "depends"
+                states = states or valid[int(m[0])]["answers"]
         out[int(m[0])] = {
             "status": status,
             "missing": _items(item.get("missing")) if status == "depends" else [],
@@ -655,18 +693,61 @@ def drop_delivery_costs(data: dict, sources: list) -> dict:
     return edit_claims(data, fix) if any(re.search(_DELIVERY, t) for t in _strings(data)) else data
 
 
+_SELLER = r"(?:מוכר|מוכרת|עוסק|חברה|חנות|אתר|עסק|ספק|בעל העסק|בית העסק)"
+_CHARGE_COPY = re.compile(
+    r",?\s*(?<![א-ת])(?P<verb>ו?(?:גם )?(?:ל?מסור|לתת|להעביר|לשלוח|להמציא|להגיש|להציג|[ימתנ]מסור|[ית]מסרו|מוסר(?:ת|ים)?|מסירת))"
+    r"(?P<gap>(?:\s+[א-ת]+){0,2}?)\s+(?:עותק|העתק)\s+(?:של\s+)?מ?ה?הודעת\s+(?:על\s+)?ה?ביטול\s+ה?חיוב(?:\s+כאמור)?")
+_DOER = re.compile(
+    rf"(?<![א-ת])(?:(?P<seller>(?:[ושכ]{{0,2}}|מ|על )ה{_SELLER})|(?P<buyer>[ושכ]{{0,2}}(?:ה?צרכן|הצרכנית|ה?קונה|הלקוח|אתם)|עליכם|תוכלו|תצטרכו))(?![א-ת])")
+_ASKS_SELLER = re.compile(r"(?<![א-ת])[ול]*(?:דרוש|בקש|וודא|בדוק|הזכיר|תבוע|הבהיר)(?![א-ת])")
+
+
+def fix_charge_copy(data: dict) -> dict:
+    """After a cancelled deal the dealer cancels the charge and gives the consumer a copy of that
+    notice. Said as something the buyer has to do, it is cut out of the sentence."""
+
+    def sellers_duty(sentence, m, step):
+        if step and not _ASKS_SELLER.search(sentence[: m.start("verb")]) and not re.match(rf"ה{_SELLER}(?![א-ת])", sentence):
+            return False
+        doers = [d for d in _DOER.finditer(sentence[: m.start("verb")])
+                 if not re.search(r"(?<![א-ת])(?:מול|עם|אל|את|של)\s+$", sentence[: d.start()])]
+        if doers:
+            return bool(doers[-1]["seller"])
+        # nobody named: "ימסור לכם עותק" is said of the seller, "למסור עותק" to the reader
+        return not step and bool(re.search(r"לכם|לצרכן|לקונה|ללקוח", m["gap"]) or re.match("ו?(?:גם )?(?:ימסור|מוסר)", m["verb"]))
+
+    def fix(sentence, step=False):
+        m = _CHARGE_COPY.search(sentence)
+        if not m or sellers_duty(sentence, m, step):
+            return sentence
+        rest = sentence[: m.start()] + sentence[m.end():]
+        return rest.strip() if len(re.findall(r"[א-ת]{2,}", sentence[: m.start()])) >= 2 else ""
+
+    if not any(_CHARGE_COPY.search(t) for t in _strings(data)):
+        return data
+    people = [
+        p if not isinstance(p, dict) or re.match(rf"ה?{_SELLER}(?![א-ת])", as_text(p.get("who")))
+        else {**p, "legal_position": _edit_sentences(as_text(p.get("legal_position")), fix) or T.NO_SECTION_FOR_PERSON}
+        for p in data.get("people") or []]
+    steps = [_edit_sentences(s, lambda x: fix(x, step=True)) for s in data.get("steps") or []]
+    out = edit_claims({**data, "people": [], "steps": []}, fix)
+    return {**out, "people": people, "steps": [s for s in steps if s]}
+
+
 def finish(data: dict, sources: list, question: str) -> dict:
     """The rules that must hold for whatever is shown, so they run again after the
     faithfulness check has changed the text. Renumbering comes after this."""
     data = require_defence_condition(data, {s["n"]: s["text"] for s in sources if s.get("open")})
     data = check_trivial_act(data, {s["n"]: s["text"] for s in sources})
     data = drop_delivery_costs(fix_return_item(data, sources, question), sources)
+    data = fix_charge_copy(data)
     data = _map_strings(data, fix_body_name)
     if "דחף" in question:  # a slip the model makes: "dismissal" for "push"
         data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])(ו?ה?)הדחה(?![א-ת])", r"\1דחיפה", s))
     data = {k: (strip_templates(plural_address(v)) if k in CITED_PARTS else v) for k, v in data.items()}
     data["steps"] = [s for s in uncite_advice(data.get("steps") or []) if s]
     data["short_answer"] = limit_citations(as_text(data.get("short_answer")))
+    data["uncertainty"] = _edit_sentences(as_text(data.get("uncertainty")), lambda s: s, standalone=True)
     return data
 
 
@@ -951,7 +1032,7 @@ def as_text(value) -> str:
 
 
 MAX_UNCERTAIN = 4
-_ADVICE = re.compile(r"משטרה|תלונה|עורכ?ת? דין|עו[\"״]ד|ייעוץ|רווחה")
+_ADVICE = re.compile(r"משטרה|תלונה|עור(?:ך|כת|כי|כות)[- ־]ה?דין|עו[\"״]ד|ייעוץ|רווחה")
 
 
 def uncite_advice(steps: list) -> list:
@@ -997,7 +1078,12 @@ def compose_uncertainty(text, unknowns: list, check: dict, unanswered: list) -> 
     """At most MAX_UNCERTAIN lines, without repeats: facts that would change the answer, open
     conditions of the sections, the model's own remarks, questions with no section. The first
     remark and the first unanswered question always get a place."""
-    remarks = [unknown_line(s) if s.startswith("האם") and not re.search("משפיע|תלוי", s) else s for s in split_sentences(as_text(text))]
+    remarks = []
+    for s in split_sentences(as_text(text)):
+        if not _LEANS.match(s):
+            remarks.append(unknown_line(s) if s.startswith("האם") and not re.search("משפיע|תלוי", s) else s)
+        elif remarks:  # "אם לא, …" shares the line, and the fate, of what it answers
+            remarks[-1] = re.sub(r"(?<![.!?;\]])$", ".", remarks[-1]) + " " + s
     groups = [
         [unknown_line(u) for u in unknowns],
         [unknown_line(m) for c in check.values() for m in c["missing"] if len(m) <= 110],
@@ -1016,7 +1102,7 @@ def compose_uncertainty(text, unknowns: list, check: dict, unanswered: list) -> 
     if pinned:  # so that the model's remark is compared with them
         first = [c for c in candidates if c[0] == 0][: MAX_UNCERTAIN - 1] + first
     for c in first + candidates:
-        words = _content_words(c[2])
+        words = _content_words(split_sentences(c[2])[0] if c[0] == 2 else c[2])
         about_12 = bool(_UNDER_12.search(c[2]))
         if c in chosen or len(chosen) >= MAX_UNCERTAIN or not words or about_12 and age_said:
             continue

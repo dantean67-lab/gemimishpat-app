@@ -74,8 +74,9 @@ class SectionCheck(unittest.TestCase):
         self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [2]}])[1],
                          {"status": "depends", "missing": ["האם הנכס התקבל לפני פחות מ-14 ימים"], "states": [2]})
         self.assertEqual(P.read_section_check(entry, [src(1)])[1]["status"], "does_not_apply")
-        entry[0]["missing"] = []
-        self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [2]}])[1]["status"], "does_not_apply")
+        entry[0].update(missing=[], contradicts="קניתי בחנות")
+        for question, want in (("קניתי, בחנות אוזניות", "does_not_apply"), ("הזמנתי אוזניות", "depends")):
+            self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [2]}], question)[1]["status"], want)
 
     def test_age_exemption_is_open_until_an_age_is_given(self):
         sec = {**src(1, num="34ו", text="לא יישא אדם באחריות פלילית בשל מעשה שעשה בטרם מלאו לו שתים עשרה שנים."),
@@ -83,7 +84,7 @@ class SectionCheck(unittest.TestCase):
         for question, want in (("ילד דחף אותי", "depends"), ("ילד בן 14 דחף אותי", "does_not_apply")):
             W._check_cached.clear()
             with mock.patch.object(W.llm, "chat_json",
-                                   return_value=json.dumps({"sections": [check(1, "does_not_apply", facts="")]})), \
+                                   return_value=json.dumps({"sections": [{**check(1, "does_not_apply", facts=""), "contradicts": "בן 14"}]})), \
                  mock.patch.object(W, "fetch_law_sections", return_value=[]):
                 _, got = W.check_sections(question, [sec], [T.AGE_QUESTION])
             self.assertEqual(got[1]["status"], want)
