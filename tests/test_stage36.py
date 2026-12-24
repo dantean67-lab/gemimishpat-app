@@ -565,6 +565,17 @@ class CoverageByCode(unittest.TestCase):
             self.assertEqual(W.main_rule(sec, [15]), ["(ב) ילד לא יעבוד אחרי 20:00."])
 
 
+class ShortAnswerKeepsTheRight(unittest.TestCase):
+    def test_run_16(self):
+        """Only the words about taking the product back go, not the right to cancel."""
+        text = ("האוזניות השבורות נחשבות לאי‑התאמה, ולכן הצרכן רשאי לבטל את העסקה בתוך 14 ימים ממועד קבלתה, "
+                "והמוכר חייב להחזיר את המחיר{} [1][2][3]")
+        law = "קיבל הצרכן את הנכס נושא העסקה או החוזה, יעמידו לרשות העוסק במקום שבו נמסר לו הנכס"
+        got = P.fix_return_item({"short_answer": text.format(" ולקבל את המוצר בחזרה"), "law_explanation": "מוצר פגום הוא אי־התאמה [1].",
+                                 "steps": [], "people": []}, [src(3, text=law)], Q3)
+        self.assertEqual(got["short_answer"], text.format(""))
+
+
 class StepsAreNeverDeleted(unittest.TestCase):
     def steps(self, step, **verdict):
         F._ask.clear()
@@ -586,6 +597,10 @@ class StepsAreNeverDeleted(unittest.TestCase):
             "לדרוש החזר בסך 100 ש\"ח [1]": "לדרוש החזר", "לשלם דמי ביטול של 5% ממחיר המוצר [1]": "לשלם דמי ביטול",
             "לכתוב למוכר תוך יומיים, ולצרף תמונה [1].": "לכתוב למוכר, ולצרף תמונה.",
             "לפנות למוכר [2]": "לפנות למוכר",
+            # live run 14: the condition was cut in its middle
+            "להקפיד על הפסקה של לפחות שלושה רבעי שעה אם משך העבודה עולה על שש שעות [2]": "להקפיד על הפסקה",
+            "אם עובדים יותר משש שעות, לתת הפסקה של חצי שעה [2]": "לתת הפסקה",
+            "אם המוכר לא מחזיר את הכסף תוך 14 ימים, לפנות לרשות [1]": "לפנות לרשות",
             "לברר את הגיל. אם הילד מתחת לגיל 12, לספר זאת [1]": "לברר את הגיל. אם הילד מתחת לגיל 12, לספר זאת",
         }.items():
             self.assertEqual(self.steps(given, status="not_supported"), [want], given)

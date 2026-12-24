@@ -1,6 +1,8 @@
-# Stage 3.6 (branch `stage-3.6`): live-tested, NOT passed, not merged
+# Stage 3.6: live-tested, passed, merged into `main`
 
-Live-tested on 2026-12-24: runs 1 to 9, then runs 10 to 13 after the fixes below. **Do not merge into `main`**: Q2 failed again (run 10). 150 offline unit tests pass, none of them uses the network.
+Live-tested on 2026-12-24, 16 answer runs. In the last round (runs 14 to 16, one per question, on commit `cac0928`) all three met the acceptance criteria listed under stage 3.5, so the branch was merged into `main`, which deploys to the live app. 165 offline unit tests pass, none of them uses the network.
+
+**Not covered by a live run:** two bugs seen in runs 14 and 16 were fixed after them and checked only by unit tests and by replaying the saved replies. The models are not deterministic, so one pass per question is not proof.
 
 | Run | Question | Result |
 |---|---|---|
@@ -48,15 +50,33 @@ Runs 10 to 13 (4 answer runs, the spare used once for a technical failure):
 - `retry_once` waits out a short rate limit that follows a cut-off reply.
 - "הדיפה" is deliberately not replaced: it is a real legal word (34י, "להדוף תקיפה").
 
+## Last round: runs 14 to 16
+
+| Run | Question | Result |
+|---|---|---|
+| 14 | Q2 | met the criteria: all 5 sources and the line about the youth pay rate. The model again left out 20 and 24; code quoted them. One step was cut in its middle ("אם משך העבודה עולה על"), fixed after the run |
+| 15 | Q1 | met the criteria: 378, 34ו, 34י; the check changed nothing |
+| 16 | Q3 | met the written criteria, but the short answer only defined a defect and no longer said that the deal can be cancelled. Fixed after the run |
+
+What changed:
+
+- **Coverage is decided by code** (`uncovered_questions`), not by the model's "covered" field: a sub-question is covered when a fitting section is tied to it. "How much" questions still need a number in the section.
+- **An uncited main section is quoted** at the end of "מה החוק אומר" (`main_rule`, `add_quoted_rules`): its first sub-section, plus the sub-section that defines a term used there. This is the last step, after the faithfulness check, so nothing edits the law's words. A first sub-section about another age is skipped. No quotes are added when the section check itself failed.
+- `drop_false_gaps` removes a remark that the sources do not state something they do state.
+- **`anchor`**: each sub-question has one main section, found by `anchor_sections` or else the reranker's first choice. Only main sections need a quote to be rejected, and only they are quoted when uncited. Other sections that the reranker tied (380 and 34יז in run 11) count as side sections.
+- The answer model gets at most 6 sections (`MAX_SENT`), main ones first.
+- **Steps are never deleted** (`bare_action`): a doubted step loses its citation, numbers, deadlines and amounts. A condition that rests on a number goes as a whole. The age of 12 stays.
+- `fix_return_item` removes only "ולקבל את המוצר בחזרה", not the whole sentence (run 16).
+- "ההדחיפה" becomes "הדחיפה".
+
 ## To do next
 
-- [ ] **Q2: the answer model can ignore sources it was given** (run 10: 20 and 22). The page then said "לא מצאתי ... שעות עבודה ביום ובשבוע", which was false: section 20 was a fitting source, and the section check had said that it states the rule. Idea: when the section check says that a section states a sub-question's rule and the answer does not cite it, ask once more or add the rule by code, and never show "לא מצאתי" for it.
-- [ ] Q3: the faithfulness check removed the most useful step, "להודיע למוכר על הפגם ולבקש ביטול העסקה בתוך ארבעה עשר ימים" [14ג, 15], as "not_supported". The steps then start after the cancellation. The short answer still gives the right and the 14 days.
-- [ ] Q1: the quote rule keeps more sections. In run 11 the reranker tied 380 (needs an injury) and 34יז to sub-questions; the check rejected both without a quote, so they stayed as "depends". That made the prompt longer, in the run whose reply was cut off. Consider letting a missing injury count as a reason.
-- [ ] Q1: the model misspells "הדחיפה" ("ההדיפה", "ההדחיפה").
-- [ ] Then live runs of Q1, Q2 and Q3, 65 seconds apart. Q2 must have sources 2א, 20, 22, 24, 40א and say that no section with the youth pay rate was found.
+- [ ] Live runs of Q2 and Q3 on the two fixes made after runs 14 and 16.
+- [ ] Q3: "המשרד להגנת הצרכן" (run 16) is not corrected to "הרשות להגנת הצרכן ולסחר הוגן", so the contact has no link. Only "הוועדה" is corrected now.
+- [ ] If 14ג is ever left uncited, its first sub-section is quoted, and that is the list of details the seller must disclose. The right to cancel is in (ג).
+- [ ] The quotes can be long and hard to read (24(ב) with its reference to the compulsory education law).
 
-Requests left after run 13: gpt-oss-20b 47, gpt-oss-120b 94, Qwen 80 (of 100 each).
+Requests left after run 16: gpt-oss-20b 37, gpt-oss-120b 90, Qwen 73 (of 100 each).
 
 ## Faithfulness check (`faithfulness.py`)
 

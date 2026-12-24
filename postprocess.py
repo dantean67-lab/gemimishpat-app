@@ -701,8 +701,10 @@ def fix_return_item(data: dict, sources: list, question: str) -> dict:
         rule = f"{T.KEEP_ITEM_LAW} [{n}]."
         return rule if wrong(cut(s)) else f"{cut(s)} {rule}"  # the rest of the sentence was fine
 
+    joined = re.compile(rf"\s+(?=ול){sends.pattern}(?=\s*(?:\[|[,.;]|$))")
+
     def without(s):
-        s = cut(s)
+        s = joined.sub("", cut(s)) if wrong(cut(s)) else cut(s)  # "... ולקבל את המוצר בחזרה"
         return "" if wrong(s) else s
 
     out = dict(data)
@@ -778,20 +780,29 @@ def fix_charge_copy(data: dict) -> dict:
 def _amount_pattern() -> re.Pattern:
     words = "|".join(sorted(map(re.escape, _WORDS), key=len, reverse=True))
     units = "|".join(sorted(map(re.escape, _UNITS), key=len, reverse=True))
+    fraction = r"[בלמ]?(?:(?:שלושה\s+)?רבעי?|חצי|מחצית ה?)\s*ה?שעה(?![א-ת])"
     number = rf"(?:[בלמכ]?[-־]?\d+(?:[.,]\d+)*|[ושהבלמכ]{{0,2}}(?:{words})(?:\s+(?:ו?(?:{words})|עשר|עשרה))?)"
     lead = (r"(?:(?:ו?ב?תוך|עד|לא יאוחר מ|לפני|אחרי|לאחר|כעבור|במשך|בסך|בסכום|בגובה|בשיעור|של|מעל|לפחות)(?:\s+|(?<=מ)[-־]?)){0,3}")
     tail = (r"(?:\s+(?:לפחות|לכל היותר|עסקים))?(?:\s+(?:מ(?:יום|היום|מועד|המועד|תאריך|רגע|הרגע|אז|קבלת|מחיר)|אחרי|לאחר)(?![א-ת])[^,.;]*?(?=\s+ול|[,.;]|\s*$))?")
     return re.compile(
-        rf"(?:,?\s+|^)(?<![א-ת]){lead}(?:{number}\s*ה?(?:{units})(?![א-ת])|[בלמ]?(?:{'|'.join(_PAIRS)})(?![א-ת])|(?<=תוך )(?:יום|שבוע|חודש|שנה|שעה)(?![א-ת])){tail}")
+        rf"(?:,?\s+|^)(?<![א-ת]){lead}(?:{fraction}|{number}\s*ה?(?:{units})(?![א-ת])|[בלמ]?(?:{'|'.join(_PAIRS)})(?![א-ת])|(?<=תוך )(?:יום|שבוע|חודש|שנה|שעה)(?![א-ת])){tail}")
 
 
 _AMOUNT = _amount_pattern()
+_CONDITION = re.compile(r"(?:^|(?<=[.;,])|,?\s)\s*(?:אם|כאשר|במקרה ש[א-ת]*)\s[^,.;]*(?:,\s*|(?=[.;])|$)")
 
 
 def bare_action(step: str) -> str:
     """"לבטל בתוך 14 ימים מיום הקבלה [1]" -> "לבטל". The age of 12 stays: it is a verified fact,
     and without it the condition would turn into a claim about every child."""
-    text = _AMOUNT.sub(lambda m: m[0] if (12.0, "שנה") in quantities(m[0]) else "", CITE.sub("", step))
+
+    def is_detail(text):
+        return (12.0, "שנה") not in quantities(text)
+
+    # A condition that rests on an amount goes as a whole: "אם עובדים יותר משש שעות" has no short form.
+    text = _CONDITION.sub(
+        lambda m: " " if is_detail(m[0]) and (_AMOUNT.search(m[0]) or quantities(m[0])) else m[0], CITE.sub("", step))
+    text = _AMOUNT.sub(lambda m: m[0] if not is_detail(m[0]) else "", text)
     text = re.sub(r"(?<!גיל )(?<!בן )(?<!בת )(?<![\d.,⁄])\d+(?:[.,]\d+)*(?!\d)\s*", "", text)
     text = re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"[ \t]{2,}", " ", text))
     return text.strip(" ,;")
