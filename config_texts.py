@@ -4,7 +4,7 @@ Later stages can change the content here without touching app.py.
 """
 
 # Bump this whenever the prompt or facts change, so old cached answers are not reused.
-PROMPT_VERSION = "3.3"
+PROMPT_VERSION = "3.4"
 
 # ---------------------------------------------------------------------------
 # Contact directory. The model never writes a phone number; the app attaches the
@@ -20,8 +20,11 @@ CONTACT_DIRECTORY = [
         "label": LABOUR_BODY,
         "link": "https://www.gov.il/he/departments/units/regularization-and-enforcement",
     },
-    # No link: its address has not been checked.
-    {"keywords": ["להגנת הצרכן"], "label": "הרשות להגנת הצרכן ולסחר הוגן"},
+    {
+        "keywords": ["רשות להגנת הצרכן", "רשות הגנת הצרכן"],
+        "label": "הרשות להגנת הצרכן ולסחר הוגן",
+        "link": "https://www.gov.il/he/service/filing_a_complaint_to_fair_trade_authority",
+    },
     {"keywords": ["משטרה", "משטרת"], "label": "משטרה", "phone": "100"},
     {
         "keywords": ['מד"א', "מדא", "אמבולנס", "מגן דוד"],
@@ -67,8 +70,23 @@ KOLZCHUT_LABEL = "לקריאה נוספת — חיפוש בכל זכות:"
 # Added by code to "מה לא בטוח" for a practical question with no matching section.
 UNANSWERED_LINE = "לא מצאתי בספר החוקים הפתוח סעיף שעונה על: {q}"
 
-# Added by code to "מה לא בטוח" for a condition that the story leaves open.
-MISSING_LINE = "לא ברור מהתיאור: {q}"
+# Added by code to "מה לא בטוח" for a fact that the story does not give; {q} starts with "אם" or
+# a question word.
+UNKNOWN_LINE = "לא כתוב {q}"
+
+# Unknowns that always matter for a deal of this kind, when the planner named none.
+DEFAULT_UNKNOWNS = {
+    "עסקת מכר מרחוק": ["אם המוכר הוא עסק ישראלי", "כמה ימים עברו מאז שקיבלתם את המוצר"],
+}
+
+# A faulty product after a cancelled deal: the law tells the buyer to keep it ready for the
+# dealer, not to send it back.
+KEEP_ITEM_STEP = "להעמיד את המוצר לרשות המוכר במקום שבו קיבלתם אותו, ולהודיע לו על כך"
+KEEP_ITEM_LAW = "אחרי הביטול מעמידים את המוצר לרשות המוכר במקום שבו קיבלתם אותו, ומודיעים לו על כך"
+
+# Closes the line about someone who was harmed and did nothing wrong.
+FORCE_POSITION = "הפעלת כוח כזו על אדם בלי הסכמתו נחשבת תקיפה"
+HARMED_NO_OFFENCE = "לפי מה שכתבתם, אין {him} אחריות פלילית{act}"
 
 # Added by code when a minor may be under the age of criminal liability and no age is given.
 AGE_QUESTION = "מאיזה גיל יש אחריות פלילית"
@@ -90,6 +108,12 @@ NO_CLEAR_ANSWER = "לפי הסעיפים שנמצאו אי אפשר לתת תש�
 UNDER_12_BOY = "אם הילד מתחת לגיל 12, לפי החוק אי אפשר להטיל עליו אחריות פלילית"
 UNDER_12_GIRL = "אם הילדה מתחת לגיל 12, לפי החוק אי אפשר להטיל עליה אחריות פלילית"
 
+# Sentences that code writes; the faithfulness check leaves them alone.
+CODE_SENTENCES = [
+    UNDER_12_BOY, UNDER_12_GIRL, DEFENCE_SHORT, *DEFENCE_POSITION.replace(" {cite}", "").split(". "), KEEP_ITEM_STEP,
+    KEEP_ITEM_LAW, FORCE_POSITION, NO_SECTION_FOR_PERSON, NO_CLEAR_ANSWER,
+]
+
 # The only facts the model may state with specific details (ages, numbers, conditions).
 VERIFIED_FACTS = [
     "בישראל, ילד מתחת לגיל 12 לא נושא באחריות פלילית.",
@@ -110,18 +134,20 @@ Rules:
 - LANGUAGE: every value is entirely in Hebrew. Not one English word. WRONG: "הדחיפה constitute assault". RIGHT: "הדחיפה היא תקיפה".
 - Use only the SOURCES and VERIFIED FACTS. After each legal claim add its source number, like [2], after a space and never attached to a letter (WRONG: "ב[2]"). short_answer has at most 3 numbers. Never write the word "סעיף" or a section number. WRONG: "זו תקיפה (לפי סעיף 378)". RIGHT: "זו תקיפה [2]".
 - A number of days, hours, an age or an amount may appear only if it is in the SOURCES or VERIFIED FACTS, always with [n], in steps too. Otherwise say there is a limit, without a number. Never invent laws or rights.
+- FAITHFUL: every sentence with [n] says only what source n says: who does what, to whom, on which condition. A number after "סעיף" inside a source is a section number, never days. Do not add costs (such as delivery), rights or steps that no source mentions. A rule that frees from liability is never a reason why someone is liable.
 - What the sources do not cover goes in "uncertainty"; stay general there.
 - SUB_QUESTIONS: law_explanation gives the practical answer (the actual hours, times, conditions) to EACH one that a source answers, with [n].
 - WHO A RULE COVERS: check DEFINED TERMS. In the youth-work law a 15-year-old is a "ילד" and so also a "נער"; a rule only for a "צעיר" (16 or older) does not cover them.
 - EXCEPTIONS: if a source overrides another and fits the situation, answer by it alone; the general rule's conditions do not appear anywhere. E.g. החופש הגדול is an official school vacation, so compulsory education, apprenticeship and permits do not come up.
-- PERMITS (היתר, אישור): a step only if a source requires one for this exact situation. Otherwise leave it out, or once in law_explanation "רק במקרים מיוחדים, כמו ...".
+- PERMITS (היתר, אישור): a step only if a source requires one for this exact situation. Otherwise leave it out.
 - short_answer: one sentence, at most 35 words, with [n], that answers the legal question. It says only what a source states: never promise a refund, a right or a duty that no source gives this person. If what someone did is allowed or forbidden only under a condition, the sentence states that condition. WRONG: "האב יכול להשתמש בכוח סביר כדי לעצור אותה" / "כן, אם מתקיימים תנאי החוק". RIGHT: "הדחיפה והבעיטה הן תקיפה, ולאב היה מותר להתערב רק אם עצר תקיפה שקרתה באותו רגע, ובכוח סביר [1][2]" / "כן, בעבודה קלה ובשעות מוגבלות [1]". Never a punishment. Safety advice first only if danger is happening now or may return.
-- "people": EVERY person in the story separately, also one whose action is not illegal (letting a friend cut in line is not a legal matter; say so). "who" uses the user's own words for the person and what they did ("הילד שדחף ובעט"); never a new verb. legal_position says what the law says about what they did, never just "קטין" or "מבוגר". Someone marked HARMED is first described as the one harmed, then their own position. RIGHT: "היא הנפגעת: דחפו אותה ובעטו בה. לתת לחברה לעקוף בתור זו לא עבירה, ולכן אין לה אחריות פלילית על כך."
+- "people": EVERY person in the story separately, also one whose action is not illegal (letting a friend cut in line is not a legal matter; say so). "who" uses the user's own words for the person and what they did ("הילד שדחף ובעט"); never a new verb. legal_position says what the law says about what they did, never just "קטין" or "מבוגר". Never leave a phrase unfinished and never write three dots. Someone marked HARMED and not DID is first described as the one harmed, then their own position. RIGHT: "היא הנפגעת: דחפו אותה ובעטו בה. לתת לחברה לעקוף בתור זו לא עבירה, ולכן אין לה אחריות פלילית על כך." For someone marked both DID and HARMED keep the order of events: what they did, what was then done to them, their legal position.
 - AGES: אב, אבא, אם, אמא, הורה, מורה, מדריך, מעסיק, שוטר and any grown-up are ALWAYS adults. The age-12 rule is only for someone marked minor or unknown; never join an adult and a child in one age sentence, never call an adult's age unknown. RIGHT: "אם הילד מתחת לגיל 12, לפי החוק אי אפשר להטיל עליו אחריות פלילית." Never write "תביעה פלילית" or "אין צורך" about it.
 - If a minor may have committed an offense and their exact age is not given, "uncertainty" says that the age matters and how the answer changes.
-- Do not assume facts: if the story does not say whether an attack had ended when someone stepped in, neither do you. If it matters, explain both cases: "אם... / אם...". When self-defence or defending another is relevant, explain its conditions.
+- Do not assume facts: if the story does not say whether an attack had ended when someone stepped in, neither do you. If it matters, explain both cases, each in a complete sentence that begins with "אם". When self-defence or defending another is relevant, explain its conditions.
 - COMPLAINTS: going to the police is an option, never an instruction. Such a step starts with "אפשר"; other steps do not. RIGHT: "אפשר להגיש תלונה במשטרה. כשהנפגעת קטינה, בדרך כלל ההורים מחליטים על כך יחד איתה."
 - PUNISHMENTS: law_explanation may mention one only if it is in the SOURCES, and if the person may be under 12, in the same sentence as the age-12 rule.
+- ADDRESS the reader in the plural: "קיבלתם", "שילמתם", "תוכלו", "שלכם", never "קיבלת" or "תוכל".
 - WORDING: plain, natural, grammatical Hebrew; reread every sentence. Each step is something the person who asked can do, and starts with an infinitive ("לוודא", "לפנות"), never with "ודא" or "פנה". A step about a legal duty says exactly who has to do what in the source (keeping an item ready for the seller to collect is not sending it back), with the [n] of the source that says it.
 - NEVER write a web address or a phone number, not even 100, 101, 118, 105 or 1201; the app adds them. In who_to_contact give the body's name and why.
 - Do not ask questions back.

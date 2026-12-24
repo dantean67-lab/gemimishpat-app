@@ -32,7 +32,8 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 PLANNER_MODEL = "openai/gpt-oss-20b"
-PLANNER_VERSION = "3.3"
+PLANNER_VERSION = "3.6"
+STORY_MODEL = "qwen/qwen3.8-27b"  # a quota of its own, shared only with the faithfulness check
 SPLIT_VERSION = "3.0"  # bump when split_sections changes, so cached laws are split again
 
 MAX_LAWS = 3
@@ -81,14 +82,24 @@ def _api_get_once(params: dict) -> dict:
 # a) Query planning (small model)
 # ---------------------------------------------------------------------------
 PLANNER_PROMPT = """Plan a search in the Israeli law book for a legal question. Return ONLY JSON:
-{"law_titles": [...], "keywords": [...], "sub_questions": [...], "search_words": [...], "topic": "employment|other", "people": [{"who": "...", "age_group": "adult|minor|unknown", "harmed": "..."}]}
+{"law_titles": [...], "keywords": [...], "sub_questions": [...], "search_words": [...], "topic": "employment|other", "people": [{"who": "...", "age_group": "adult|minor|unknown"}]}
 - law_titles: up to 3 real Israeli laws likely to apply, Hebrew short title without year ("חוק העונשין", "חוק עבודת הנוער"). Omit any law you are not sure exists. Common areas: buying a product or service -> חוק הגנת הצרכן, חוק המכר; renting a home -> חוק השכירות והשאילה; wages -> חוק הגנת השכר, חוק שכר מינימום; insult or rumours -> חוק איסור לשון הרע; photos and privacy -> חוק הגנת הפרטיות; school -> חוק זכויות התלמיד.
 - keywords: up to 8 Hebrew terms as they appear IN THE LAW, never the story's own words. Name the legal concept first (דחף ובעט -> תקיפה; משך וזרק ילד -> תקיפה, הגנה על אדם אחר; עבודה של בן 15 -> העסקת נוער, שעות עבודה), then give each concept twice: noun and verb/participle.
   Good pairs: "תקיפה","תוקף" | "העסקה","מעסיק" | "הגנה עצמית","מתגונן" | "אחריות פלילית","אחראי" | "אי־התאמה","ממכר" | "ביטול עסקה","מכר מרחוק". These show the format: use only concepts this question is about.
 - sub_questions: 2 to 5 short Hebrew phrases, each one concrete practical question a person in this situation needs the LAW to answer. When a minor works, always these five: "גיל עבודה מותר", "שעות עבודה ביום ובשבוע", "עבודה בלילה", "הפסקות ומנוחה", "תשלום שכר לנוער וגובה השכר" (for vacation work the first is "גיל עבודה מותר בחופשה"). For a fight: "מה נחשב תקיפה", "מתי מותר להגן על אדם אחר בכוח", "מאיזה גיל יש אחריות פלילית". For a purchase that went wrong: "מתי מוצר נחשב לא תקין (אי־התאמה)", "ביטול העסקה ועד מתי", "מה המוכר צריך להחזיר". One topic per phrase, no names, no duplicates.
 - search_words: 2 or 3 everyday Hebrew words naming the topic, for a rights-website search ("עבודת נוער", "חופשת קיץ").
 - topic: "employment" if the question is about work, wages or an employer; otherwise "other".
-- people: everyone the story mentions, each "who" in the user's own words, never a new verb, and nobody the story does not mention (the list may be empty). Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint. "harmed": if someone used force on this person or hurt them, what was done to them, in the user's own verbs, as a short Hebrew clause ("דחפו אותה ובעטו בה"); otherwise ""."""
+- people: everyone the story mentions, each "who" in the user's own words, never a new verb, and nobody the story does not mention (the list may be empty). Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint."""
+
+# A second, small request. In one request with the search plan, the extra questions made the
+# planner return 2 keywords instead of 8, and a whole law was not found.
+STORY_PROMPT = """Read a legal question in Hebrew and return ONLY JSON about the story:
+{"people": [{"who": "...", "did": "...", "harmed": "...", "ordinary": "..."}], "key_unknowns": ["..."]}
+- people: everyone in the story, "who" in the user's own words ("הילדה", "האבא של הילדה"). [] if nobody is described.
+  did: if this person used force, threatened or damaged something: what they did, in the user's own verbs, as a clause without the name ("דחף אותה ובעט בה"). Otherwise "".
+  harmed: if someone did such a thing TO this person: what was done to them, in the user's own verbs, impersonal plural ("דחפו אותה ובעטו בה"). Otherwise "".
+  ordinary: an everyday act of theirs that set things off and is neither force nor damage ("נתנה לחברה לעקוף בתור"). Otherwise "".
+- key_unknowns: 1 to 3 facts the user did NOT write and on which the legal outcome turns, most important first. Short Hebrew phrases that start with "אם" or "כמה" and address the user in the plural. For an online purchase: "אם המוכר הוא עסק ישראלי", "כמה ימים עברו מאז שקיבלתם את המוצר". For a fight: "אם הדחיפות עוד נמשכו כשהאב התערב". Leave out whatever the question already says in any words (summer vacation, an age), far-fetched guesses, and actions the user can still take (cancel, notify, complain)."""
 
 AGE_GROUPS = ("adult", "minor", "unknown")
 
@@ -107,7 +118,7 @@ def _fallback_plan(question: str) -> dict:
             seen.add(w)
             keywords.append(w)
     return {"law_titles": [], "keywords": keywords[:MAX_KEYWORDS], "people": [],
-            "sub_questions": [], "search_words": keywords[:2], "topic": "other"}
+            "sub_questions": [], "search_words": keywords[:2], "key_unknowns": [], "topic": "other"}
 
 
 def _unique_strings(raw, limit: int, max_chars: int = 80) -> list:
@@ -125,15 +136,16 @@ def _parse_people(raw_people) -> list:
         if isinstance(p, dict):
             who = str(p.get("who", "")).strip()
             age = str(p.get("age_group", "")).strip().lower()
-            harmed = p.get("harmed")
+            harmed, did, ordinary = p.get("harmed"), p.get("did"), p.get("ordinary")
         else:
-            who, age, harmed = str(p).strip(), "", ""
+            who, age, harmed, did, ordinary = str(p).strip(), "", "", "", ""
         if not who:
             continue
         person = {"who": who, "age_group": age if age in AGE_GROUPS else "unknown"}
-        harmed = harmed.strip(" .") if isinstance(harmed, str) else ""
-        if re.search(r"[א-ת]{2}", harmed) and len(harmed) <= 80:
-            person["harmed"] = harmed
+        for key, clause in (("did", did), ("harmed", harmed), ("ordinary", ordinary)):
+            clause = clause.strip(" .") if isinstance(clause, str) else ""
+            if re.search(r"[א-ת]{2}", clause) and len(clause) <= 80:
+                person[key] = clause
         people.append(person)
     return people[:8]
 
@@ -175,6 +187,34 @@ def _ask_planner(question: str) -> dict:
     }
 
 
+@st.cache_data(ttl=DAY, show_spinner=False)
+def _story_cached(question: str, version: str) -> dict:
+    raw = llm.chat_json(
+        STORY_MODEL,
+        [{"role": "system", "content": STORY_PROMPT}, {"role": "user", "content": question}],
+        {"temperature": 0, "max_completion_tokens": 600, "response_format": {"type": "json_object"}},
+        timeout=20,
+    )
+    data = json.loads(raw)
+    return {"people": _parse_people(data.get("people")), "key_unknowns": _unique_strings(data.get("key_unknowns"), 3, 90)}
+
+
+def add_story(plan: dict, question: str) -> dict:
+    """Add who did what to whom, and the key unknowns. The answer is only a little poorer
+    without them, so a failure here changes nothing else."""
+    try:
+        story = _story_cached(question, PLANNER_VERSION)
+    except Exception:
+        return {**plan, "key_unknowns": []}
+    people = [dict(p) for p in plan["people"]]
+    for told in story["people"]:
+        same = [p for p in people if P.bare_name(p["who"]) == P.bare_name(told["who"])]
+        if len(same) == 1:
+            same[0].update({k: told[k] for k in ("did", "harmed", "ordinary") if told.get(k)})
+    people = P.infer_harmed([P.check_harmed(p, question) for p in people])
+    return {**plan, "people": people, "key_unknowns": story["key_unknowns"]}
+
+
 LAST_PLAN_ERROR = None  # set when the planner failed, so a test run can see why
 
 
@@ -185,13 +225,13 @@ def plan_query(question: str) -> dict:
         plan = {
             **plan,
             "people": [
-                P.check_harmed({**p, "who": P.own_words_label(p["who"], question)}, question)
+                {**p, "who": P.own_words_label(p["who"], question)}
                 for p in plan["people"] if P.is_mentioned(p["who"], question)
             ],
             "sub_questions": list(dict.fromkeys(P.own_words_text(s, question) for s in plan["sub_questions"])),
         }
         LAST_PLAN_ERROR = None
-        return plan
+        return add_story(plan, question)
     except Exception as e:
         LAST_PLAN_ERROR = f"{type(e).__name__}: {e}"
         return _fallback_plan(question)
@@ -202,7 +242,8 @@ def format_people_for_prompt(people: list) -> str:
         return "PEOPLE: not identified."
     lines = ["PEOPLE (age_group comes from the story; only \"minor\" or \"unknown\" may be treated as possibly under 12):"]
     for p in people:
-        lines.append(f"- {p['who']}: {p['age_group']}" + (f"; HARMED: {p['harmed']}" if p.get("harmed") else ""))
+        lines.append(f"- {p['who']}: {p['age_group']}" + "".join(
+            f"; {key.upper()}: {p[key]}" for key in ("did", "harmed") if p.get(key)))
     return "\n".join(lines)
 
 
@@ -995,7 +1036,7 @@ def format_open_conditions(check: dict) -> str:
     if not lines:
         return ""
     return ("OPEN CONDITIONS (the story does not say; the source helps only if they hold. Never decide that they "
-            "hold or do not hold, not in short_answer and not in people: write \"רק אם...\"):\n") + "\n".join(lines)
+            "hold or do not hold, not in short_answer and not in people: say in full what the condition is):\n") + "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,333 @@
+"""Offline tests for stage 3.6: faithfulness, quantities, template text, plural address."""
+
+import json
+import re
+import unittest
+from unittest import mock
+
+from tests.test_stage3 import app, cites, retrieval, src
+
+import config_texts as T
+import faithfulness as F
+import postprocess as P
+import sources_wikisource as W
+
+SALE_15 = ("לא היתה אי־ההתאמה ניתנת לגילוי בבדיקה סבירה, זכאי הקונה להסתמך עליה על אף האמור בסעיף 14, "
+           "ובלבד שנתן למוכר הודעה עליה מיד לאחר שגילה אותה")
+CONSUMER_14C = "רשאי הצרכן לבטל את העסקה עד ארבעה עשר ימים מיום קבלת הנכס"
+CONSUMER_14E = ("ביטל צרכן חוזה עקב פגם בנכס (1) יחזיר העוסק לצרכן בתוך 14 ימים מיום קבלת ההודעה על הביטול את מחיר "
+                "העסקה (2) קיבל הצרכן את הנכס, יעמידו לרשות העוסק במקום שבו נמסר לו הנכס ויודיע על כך לעוסק")
+Q3 = "הזמנתי אוזניות מאתר אינטרנט והן הגיעו שבורות. מה מגיע לי?"
+
+
+class Faithfulness(unittest.TestCase):
+    def setUp(self):
+        F._ask.clear()
+        patch = mock.patch.object(W, "fetch_law_sections", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_check(self, data, sources, results, question=Q3):
+        data = {"steps": [], "people": [], "who_to_contact": [], "uncertainty": "", **data}
+        reply = results if isinstance(results, Exception) else json.dumps({"results": results})
+        with mock.patch.object(F.llm, "chat_json", **(
+                {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": reply})) as chat:
+            out = F.verify_answer((data, sources, [], ["מילה"]), question)
+        self.chat = chat
+        return out
+
+    def test_unsupported_is_removed_and_numbers_close(self):
+        data, cited, uncited, words = self.run_check(
+            {"short_answer": "אפשר לבטל [1].", "law_explanation": "אפשר לבטל את העסקה [1]. הוא אחראי למעשה [2]. יש החזר [3]."},
+            [src(1), src(2), src(3)],
+            [{"id": 1, "status": "supported"}, {"id": 2, "status": "supported"}, {"id": 3, "status": "not_supported"},
+             {"id": 4, "status": "supported"}])
+        self.assertEqual(data["law_explanation"], "אפשר לבטל את העסקה [1]. יש החזר [2].")
+        self.assertEqual([s["section_number"] for s in cited], ["1", "3"])
+        self.assertEqual(([s["section_number"] for s in uncited], words), (["2"], ["מילה"]))
+
+    def test_partly_is_replaced_only_by_a_good_correction(self):
+        sentence = "המוכר יחזיר את הכסף כולל עלות המשלוח [1]."
+        for corrected, want in {
+            "המוכר יחזיר את הכסף.": "המוכר יחזיר את הכסף [1].",
+            "המוכר יחזיר את הכסף בתוך 30 ימים [1].": "",       # a number the law does not state
+            "המוכר יחזיר את הכסף [2].": "",                     # a source the sentence did not cite
+            "המוכר must להחזיר [1].": "", "לפי סעיף 14 יחזיר [1].": "", "יחזיר (רק אם...) [1].": "", "": "",
+            "תוכל לקבל את הכסף [1].": "תוכלו לקבל את הכסף [1].",
+        }.items():
+            data, *_ = self.run_check({"law_explanation": f"אפשר לבטל את העסקה [1]. {sentence}"}, [src(1, text=CONSUMER_14E), src(2)],
+                                      [{"id": 2, "status": "partly", "corrected": corrected}])
+            self.assertEqual(data["law_explanation"], f"אפשר לבטל את העסקה [1]. {want}".strip(), corrected)
+            F._ask.clear()
+
+    def test_short_answer_is_rebuilt(self):
+        data, *_ = self.run_check({"short_answer": "החברה חייבת לפצות אתכם [1].", "law_explanation": "כדאי לשמור על הקופסה. אפשר לבטל את העסקה [1]."},
+                                  [src(1)], [{"id": 1, "status": "not_supported"}])
+        self.assertEqual(data["short_answer"], "אפשר לבטל את העסקה [1].")
+        F._ask.clear()
+        data, *_ = self.run_check({"short_answer": "החברה חייבת לפצות אתכם [1]."}, [src(1)], [{"id": 1, "status": "not_supported"}])
+        self.assertEqual(data["short_answer"], T.NO_CLEAR_ANSWER)
+
+    def test_failure_shows_the_answer_and_logs_no_details(self):
+        given = {"short_answer": "אפשר לבטל [1].", "law_explanation": "אפשר לבטל את העסקה [1]."}
+        for error in (F.llm.GroqFailed("secret"), F.llm.RateLimited(900), ValueError("secret"), TimeoutError("secret")):
+            F._ask.clear()
+            with self.assertLogs(F.log, "WARNING") as logs, mock.patch.object(F.log, "disabled", False):
+                import logging
+                logging.disable(logging.NOTSET)
+                try:
+                    data, cited, *_ = self.run_check(given, [src(1)], error)
+                finally:
+                    logging.disable(logging.CRITICAL)
+            self.assertEqual((data["short_answer"], len(cited)), (given["short_answer"], 1))
+            self.assertNotIn("secret", "".join(logs.output))
+        F._ask.clear()
+        self.assertEqual(self.run_check(given, [src(1)], [{"id": 77, "status": "supported"}])[0]["short_answer"], given["short_answer"])
+
+    def test_liability_never_rests_on_a_rule_that_frees(self):
+        data, cited, *_ = self.run_check(
+            {"law_explanation": "דחיפה היא תקיפה [1].", "people": [{"who": "האב", "legal_position": "עלול להיות אחראי [2]"}]},
+            [src(1), src(2)], [{"id": 1, "status": "supported"}, {"id": 2, "status": "not_supported"}])
+        self.assertEqual((data["people"][0]["legal_position"], len(cited)), (T.NO_SECTION_FOR_PERSON, 1))
+
+    def test_what_is_sent(self):
+        self.run_check({"short_answer": f"{T.DEFENCE_SHORT} [1].", "law_explanation": "חלק ראשון; חלק שני של המשפט [1].",
+                        "steps": ["לשמור את הקבלה"], "uncertainty": "לא כתוב אם המוכר ישראלי"}, [src(1)], [{"id": 1, "status": "supported"}])
+        self.assertEqual(self.chat.call_args.args[0], F.MODEL)
+        self.assertNotIn(F.MODEL, (app.MODEL, W.PLANNER_MODEL))
+        sent = self.chat.call_args.args[1][1]["content"].split("SENTENCES:\n")[1]
+        self.assertEqual(sent, "1. חלק ראשון; חלק שני של המשפט [1].")
+
+    def test_size_and_full_text(self):
+        long = "\n".join(f"({c}) " + "מילה " * 300 for c in "אבגדהו")
+        with mock.patch.object(W, "fetch_law_sections", return_value=[src(1, text=long)]):
+            text = F.full_text(src(1, text="קטע קצר"))
+        self.assertEqual(text, long)
+        message = F.build_message("ש" * 1000, ["משפט ארוך למדי " * 8 + "[1]."] * 25, {n: long for n in range(1, 9)}, {n: "ת" for n in range(1, 9)})
+        self.assertLess(W._estimate_tokens(F.PROMPT + message), 8000)
+        self.assertLess(len(message.split("SENTENCES")[0]), F.MAX_LAW_CHARS + 1400)
+
+    def test_page_checks_the_answer(self):
+        with open(app.__file__, encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"F\.verify_answer\(result, q, ")
+
+
+class Units(unittest.TestCase):
+    def test_section_numbers_are_not_quantities(self):
+        for text in (SALE_15, "לפי סעיף 14(ב) ימים אחדים", "בסעיף 14", "סעיפים 14א(ג), 14ג(ג) או 14ג1(ג)", "תקנה 3 שעות העבודה"):
+            self.assertEqual({q for q in P.quantities(text) if q[0] in (3, 12, 14)}, set(), text)
+        self.assertEqual(P.quantities("לפי סעיף 14, 30 ימים"), {(30.0, "יום")})
+        self.assertEqual(P.quantities("אחרי 14 הימים, 3 ימי עסקים, 100 ש\"ח, 5%"), {(14.0, "יום"), (3.0, "יום"), (100.0, "שקל"), (5.0, "אחוז")})
+
+    def test_sale_law_15_does_not_state_14_days(self):
+        texts = {1: CONSUMER_14C, 4: SALE_15}
+        got = P.require_quantity_sources({"law_explanation": "הצרכן יכול להסתמך עליו גם אחרי 14 הימים [4]. אפשר לבטל עד 14 ימים [1]."}, texts, Q3)
+        self.assertEqual(got["law_explanation"], "אפשר לבטל עד 14 ימים [1].")
+
+    def test_same_number_other_unit(self):
+        got = P.require_quantity_sources({"law_explanation": "מותר לעבוד. עד 8 ימים [1]. עד שמונה שעות [1]."}, {1: "לא יותר משמונה שעות ביום"}, "")
+        self.assertEqual(got["law_explanation"], "מותר לעבוד. עד שמונה שעות [1].")
+
+
+class TemplateText(unittest.TestCase):
+    def test_prompts_have_nothing_unfinished_to_copy(self):
+        conditions = W.format_open_conditions({1: {"status": "depends", "missing": []}})
+        for prompt in (T.SYSTEM_PROMPT, conditions, W.CHECK_PROMPT, F.PROMPT, T.HEBREW_REMINDER):
+            self.assertNotRegex(prompt, r"[א-ת]\s*(?:\.{3}|…)")
+
+    def test_nothing_reaches_the_page(self):
+        bad = "אפשר לבטל (רק אם...) את העסקה [1]. מותר רק אם... [1]. אם... / אם... כך [1]. {q} <b> [n] עוד …"
+        data, *_ = app.finalize_answer(
+            {"short_answer": bad, "law_explanation": bad, "steps": [bad], "uncertainty": bad, "people": [{"who": "המוכר", "legal_position": bad}],
+             "who_to_contact": [{"name": "עירייה", "why": bad}]}, retrieval([src(1)]), question="המוכר")
+        self.assertNotRegex(json.dumps(data, ensure_ascii=False), r"\.\.\.|…|רק אם|\{q|<b>|\[n\]")
+        self.assertIn("אפשר לבטל את העסקה [1].", data["law_explanation"])
+
+    def test_code_texts_are_filled_in(self):
+        self.assertNotIn("{", P.unknown_line("האם א") + "".join(T.CODE_SENTENCES))
+        self.assertEqual(P.strip_templates("אפשר, אם תרצו. רק אם זה סביר."), "אפשר, אם תרצו. רק אם זה סביר.")
+
+
+class ReturnItem(unittest.TestCase):
+    SOURCES = [src(1, text=CONSUMER_14C), src(2, text=CONSUMER_14E)]
+
+    def fix(self, question=Q3, **data):
+        return P.fix_return_item({"law_explanation": "", "steps": [], "people": [], **data}, self.SOURCES, question)
+
+    def test_steps(self):
+        for step in ("להחזיר את האוזניות השבורות למוכר לפי הוראותיו", "לשלוח למוכר את המוצר בחזרה", "לארוז ולהחזיר את האוזניות",
+                     "לתאם עם החברה את החזרת המוצר", "להחזיר אותן לחנות"):
+            self.assertEqual(self.fix(steps=[step])["steps"], [f"{T.KEEP_ITEM_STEP} [2]"], step)
+        for step in ("לבקש מהמוכר להחזיר את הכסף", "לשלוח למוכר תמונות של האוזניות", "לשלוח למוכר הודעת ביטול",
+                     "לוודא שהמוכר מחזיר את מחיר המוצר", "לשמור את האוזניות והאריזה"):
+            self.assertEqual(self.fix(steps=[step])["steps"], [step])
+
+    def test_text(self):
+        got = self.fix(short_answer="אפשר לבטל ולקבל החזר מלא, כולל החזרת המוצר השבור, ללא דמי ביטול [1][2].",
+                       law_explanation="המוכר חייב להחזיר את הכסף ולדרוש מהצרכן להחזיר את המוצר [2].",
+                       people=[{"who": "החברה", "legal_position": "חייבת לקבל את המוצר בחזרה [2]"}])
+        self.assertEqual(got["short_answer"], "אפשר לבטל ולקבל החזר מלא, ללא דמי ביטול [1][2].")
+        self.assertEqual(got["law_explanation"], f"המוכר חייב להחזיר את הכסף [2]. {T.KEEP_ITEM_LAW} [2].")
+        self.assertEqual(self.fix(law_explanation="הצרכן צריך להחזיר את המוצר [2].")["law_explanation"], f"{T.KEEP_ITEM_LAW} [2].")
+        self.assertEqual(got["people"][0]["legal_position"], T.NO_SECTION_FOR_PERSON)
+
+    def test_delivery_costs_need_a_source(self):
+        given = {"steps": ["לבקש החזר מלא כולל עלות המשלוח, ללא דמי ביטול", "לדרוש את דמי המשלוח"], "law_explanation": "יש החזר [1]."}
+        self.assertEqual(P.drop_delivery_costs(given, self.SOURCES)["steps"], ["לבקש החזר מלא, ללא דמי ביטול"])
+        self.assertEqual(P.drop_delivery_costs(given, [src(1, text="הוצאות המשלוח יוחזרו")]), given)
+
+    def test_only_for_a_fault(self):
+        self.assertEqual(self.fix("הזמנתי אוזניות והתחרטתי", steps=["להחזיר את האוזניות"])["steps"], ["להחזיר את האוזניות"])
+
+
+class Uncertainty(unittest.TestCase):
+    def test_actions_are_not_doubts(self):
+        for item in ("האם ביטל את העסקה", "האם קיבל את ההודעה על הביטול", "האם הצרכן הודיע למוכר", "האם נשלחה הודעה", "האם הוגשה תלונה"):
+            self.assertEqual(P.compose_uncertainty("", [], {1: {"missing": [item]}}, []), "", item)
+        self.assertEqual(P.compose_uncertainty("", [], {1: {"missing": ["האם קיבלתם את המוצר"]}}, []), "לא כתוב אם קיבלתם את המוצר")
+
+    def test_lines(self):
+        got = P.compose_uncertainty("הגיל משפיע על האחריות", ["אם המוכר הוא עסק ישראלי", "כמה ימים עברו מאז שקיבלתם את המוצר", "אם יש קבלה"],
+                                    {1: {"missing": ["האם המוכר הוא עסק ישראלי", "האם המוצר נפתח"]}}, ["גובה השכר", "זמן"]).split("\n")
+        self.assertEqual(got, ["לא כתוב אם המוכר הוא עסק ישראלי", "לא כתוב כמה ימים עברו מאז שקיבלתם את המוצר",
+                               "הגיל משפיע על האחריות", T.UNANSWERED_LINE.format(q="גובה השכר")])
+
+    def test_no_line_twice(self):
+        self.assertEqual(P.compose_uncertainty("", [], {}, ["גובה השכר"]), T.UNANSWERED_LINE.format(q="גובה השכר"))
+
+    def test_usual_unknowns_when_the_planner_gives_none(self):
+        remote = [src(1, title="עסקת מכר מרחוק")]
+        self.assertEqual(P.key_unknowns({"key_unknowns": ["אם ביטלתם את העסקה"]}, remote, Q3), T.DEFAULT_UNKNOWNS["עסקת מכר מרחוק"])
+        self.assertEqual(P.key_unknowns({"key_unknowns": ["בן כמה הנער", "אם זו חופשה רשמית"]}, [], "נער בן 15"), ["אם זו חופשה רשמית"])
+
+
+class PluralAddress(unittest.TestCase):
+    def test_forms(self):
+        for given, want in {
+            "אם קיבלת את המוצר, תוכל לבטל": "אם קיבלתם את המוצר, תוכלו לבטל", "הכסף ששילמת": "הכסף ששילמתם",
+            "המוצר שהזמנת": "המוצר שהזמנתם", "אם ביטלת, מגיע לך החזר": "אם ביטלתם, מגיע לכם החזר",
+            "אתה יכול לבטל": "אתם יכולים לבטל", "את זכאית להחזר": "אתם זכאים להחזר", "הזכות שלך": "הזכות שלכם",
+            "לבקש חשבונית ולידע את המוכר": "לבקש חשבונית וליידע את המוכר", "לידע את המוכר": "ליידע את המוכר",
+            # not the reader
+            "החברה תוכל לבקש": "החברה תוכל לבקש", "הזמנת מוצר באינטרנט": "הזמנת מוצר באינטרנט", "החזרת הכסף": "החזרת הכסף",
+            "הילדה לא תוכל להעיד": "הילדה לא תוכל להעיד", "לבטל את העסקה": "לבטל את העסקה", "וליידע אותו": "וליידע אותו",
+            "בחוק כתוב ”אם קיבלת הודעה“ ותוכל": "בחוק כתוב ”אם קיבלת הודעה“ ותוכלו",
+        }.items():
+            self.assertEqual(P.plural_address(given), want)
+        self.assertEqual(P.singular_address({"a": ["תוכלו"], "b": "אם קיבלת"}), ["אם קיבלת"])
+
+
+class LiveQ1(unittest.TestCase):
+    """The first live Q1 of stage 3.6: the planner did not say who was harmed."""
+
+    PLAN = [{"who": "הילדה", "ordinary": "נתנה לחברה לעקוף בתור"}, {"who": "הילד", "did": "דחף אותה ובעט בה"},
+            {"who": "האב", "did": "משך את הילד בחולצה, זרק אותו על כיסא וצעק עליו"}]
+
+    def test_harm_is_inferred(self):
+        got = P.infer_harmed(self.PLAN)
+        self.assertEqual([p.get("harmed") for p in got],
+                         ["הילד דחף אותה ובעט בה", "האב משך את הילד בחולצה, זרק אותו על כיסא וצעק עליו", None])
+        two_girls = [*self.PLAN[:2], {"who": "החברה"}]
+        self.assertFalse(any(p.get("harmed") for p in P.infer_harmed(two_girls)))
+
+    def test_emptied_line_is_written_again(self):
+        plan = P.infer_harmed(self.PLAN)
+        want = "היא הנפגעת: הילד דחף אותה ובעט בה. לפי מה שכתבתם, אין לה אחריות פלילית על כך שנתנה לחברה לעקוף בתור."
+        for position in (T.NO_SECTION_FOR_PERSON, "היא הנפגעת: הילד דחף אותה ובעט בה."):
+            self.assertEqual(P.describe_harmed([{"who": "הילדה", "legal_position": position}], plan)[0]["legal_position"], want)
+        F._ask.clear()
+        data = {"short_answer": "", "law_explanation": "זו תקיפה [1].", "steps": [], "uncertainty": "",
+                "people": [{"who": "הילדה", "legal_position": "אין עליה אחריות פלילית [1]"}]}
+        with mock.patch.object(W, "fetch_law_sections", return_value=[]), mock.patch.object(
+                F.llm, "chat_json", return_value='{"results": [{"id": 2, "status": "not_supported"}]}'):
+            got = F.verify_answer((data, [src(1)], [], []), "ש", plan)[0]
+        self.assertEqual(got["people"][0]["legal_position"], want)
+
+    def test_story_is_added_to_the_plan(self):
+        plan = {"people": [{"who": "הילדה", "age_group": "minor"}, {"who": "הילד", "age_group": "minor"}, {"who": "האבא", "age_group": "adult"}],
+                "keywords": ["תקיפה"]}
+        question = "ילדה נתנה לחברה לעקוף בתור. ילד דחף אותה ובעט בה. האב משך את הילד"
+        story = {"people": [{"who": "ילדה", "harmed": "דחפו אותה ובעטו בה", "ordinary": "נתנה לחברה לעקוף בתור"},
+                            {"who": "הילד", "did": "דחף אותה ובעט בה"}, {"who": "האב", "did": "משך את הילד"}],
+                 "key_unknowns": ["אם הילד מתחת לגיל 12"]}
+        W._story_cached.clear()
+        with mock.patch.object(W.llm, "chat_json", return_value=json.dumps(story)):
+            got = W.add_story(plan, question)
+        self.assertEqual([p.get("harmed") for p in got["people"]], ["דחפו אותה ובעטו בה", "האבא משך את הילד", None])
+        self.assertEqual((got["keywords"], got["key_unknowns"]), (["תקיפה"], ["אם הילד מתחת לגיל 12"]))
+        W._story_cached.clear()
+        with mock.patch.object(W.llm, "chat_json", side_effect=W.llm.GroqFailed()):
+            self.assertEqual(W.add_story(plan, question), {**plan, "key_unknowns": []})
+        self.assertNotIn(W.STORY_MODEL, (W.PLANNER_MODEL, app.MODEL))
+
+    def test_thin_line_says_what_happened(self):
+        plan = [{"who": "הילדה", "harmed": "דחפו אותה ובעטו בה", "ordinary": "נתנה לחברה לעקוף בתור"}]
+        got = P.describe_harmed([{"who": "הילדה", "legal_position": "היא נפגעה בתקיפה; אין עליה אחריות פלילית."}], plan)
+        self.assertEqual(got[0]["legal_position"], "היא הנפגעת: דחפו אותה ובעטו בה. לפי מה שכתבתם, אין לה אחריות פלילית "
+                                                   "על כך שנתנה לחברה לעקוף בתור.")
+
+    def test_removed_position_is_rebuilt_from_the_sections(self):
+        sources = [src(1, text="הדוחף אדם – הרי זו תקיפה"), src(2, text="לא יישא אדם באחריות פלילית בטרם מלאו לו שתים עשרה שנים"),
+                   src(3, text="מעשה שהיה דרוש כדי להדוף תקיפה")]
+        plan = [{"who": "הילד", "age_group": "minor", "did": "דחף אותה", "harmed": "משכו אותו"},
+                {"who": "האב", "age_group": "adult", "did": "משך את הילד"}]
+        got = [p["legal_position"] for p in P.describe_harmed(
+            [{"who": p["who"], "legal_position": T.NO_SECTION_FOR_PERSON} for p in plan], plan, sources)]
+        self.assertEqual(got[0], f"דחף אותה. אחר כך משכו אותו. {T.FORCE_POSITION} [1]. {T.UNDER_12_BOY} [2].")
+        self.assertEqual(got[1], f"{T.FORCE_POSITION} [1]. {T.DEFENCE_POSITION.format(cite='[3]')}")
+        # the check removed the only legal sentence and left the story
+        again = P.describe_harmed([{"who": "הילד", "legal_position": "דחף אותה. אחר כך משכו אותו."}], plan, sources)
+        self.assertEqual(again[0]["legal_position"], got[0])
+        self.assertEqual(P.describe_harmed(again, plan, sources), again)
+
+    def test_checker_sees_the_limit_and_the_person(self):
+        defence = src(1, law="חוק העונשין", num="34י", text="מעשה שהיה דרוש כדי להדוף תקיפה")
+        limit = src(2, law="חוק העונשין", num="34טז", text="הוראות סעיפים 34י, 34יא לא יחולו כאשר המעשה לא היה סביר")
+        with mock.patch.object(W, "fetch_law_sections", return_value=[defence, limit]):
+            self.assertIn("לא היה סביר", F.limits_of(defence))
+            self.assertEqual(F.limits_of(src(3)), "")
+        self.assertIn("1. (about האב) הוא תקף [1].", F.build_message("ש", ["הוא תקף [1]."], {1: "ט"}, {1: "כ"}, {"הוא תקף [1].": "האב"}))
+
+    def test_advice_has_no_citation(self):
+        self.assertEqual(P.uncite_advice(["אפשר לפנות למשטרה [5].", "לבטל בתוך 14 ימים [1]", "לשמור קבלה [2]"]),
+                         ["אפשר לפנות למשטרה.", "לבטל בתוך 14 ימים [1]", "לשמור קבלה [2]"])
+
+    def test_wording(self):
+        for given, want in {"הוא חשוף לעונש לפי [1] ו‑34י [2][5]": "הוא חשוף לעונש [1] [2][5]",
+                            "האב מותר להשתמש בכוח [1]": "לאב מותר להשתמש בכוח [1]", "השימוש מותר לאב": "השימוש מותר לאב",
+                            "לא ברור האם מותר להעסיק בלילה": "לא ברור האם מותר להעסיק בלילה",
+                            "הפסקה חובה לפי [2]: חצי שעה [2].": "הפסקה חובה: חצי שעה [2].",
+                            "עד 14 ימים [1]": "עד 14 ימים [1]"}.items():
+            self.assertEqual(P.fix_citation_wording(given), want)
+
+    def test_decisive_conditions_come_first(self):
+        check = {1: {"missing": T.DEFENCE_MISSING}, 2: {"missing": [T.AGE_MISSING]}}
+        remark = "לא ידוע אם התקיפה נמשכה ברגע ההתערבות של האב והאם הכוח שהשתמש היה סביר, וכן לא מצוין גיל הילד אם הוא מתחת או מעל 12."
+        got = P.compose_uncertainty(remark, ["אם הילד מתחת לגיל 12", "אם הילד היה במצב חירום"], check, []).split("\n")
+        self.assertEqual(got, [P.unknown_line(m) for m in (*T.DEFENCE_MISSING, T.AGE_MISSING)])
+
+
+class Directory(unittest.TestCase):
+    def test_consumer_authority(self):
+        for name in ("הרשות להגנת הצרכן ולסחר הוגן", "הרשות להגנת הצרכן", "רשות הגנת הצרכן", "רשות להגנת הצרכן"):
+            c = app.fix_contacts([{"name": name}])[0]
+            self.assertEqual((c["name"], c["how"], c["link"]), (
+                "הרשות להגנת הצרכן ולסחר הוגן", "", "https://www.gov.il/he/service/filing_a_complaint_to_fair_trade_authority"))
+        self.assertNotIn("link", app.fix_contacts([{"name": "המועצה הישראלית להגנת הצרכן"}])[0])
+
+
+class CitationIsNotASubject(unittest.TestCase):
+    def test_wording(self):
+        for given, want in {"בחוק הגנת הצרכן, [3] מאפשר לבטל עסקה [3].": "חוק הגנת הצרכן מאפשר לבטל עסקה [3].",
+                            "חוק המכר [2] קובע כלל.": "חוק המכר קובע כלל [2]."}.items():
+            self.assertEqual(P.fix_citation_wording(given), want)
+
+
+class Network(unittest.TestCase):
+    def test_blocked(self):
+        with self.assertRaises(AssertionError):
+            W.requests.get("https://he.wikisource.org")
+
+
+if __name__ == "__main__":
+    unittest.main()

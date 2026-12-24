@@ -318,7 +318,8 @@ class Retrieval(unittest.TestCase):
         a = src(1, num="2", text="כלל")
         b = src(2, num="2א", text="מותר, על אף האמור בסעיף 2, בעבודות קלות; על אף האמור בסעיף קטן (א); על אף האמור בסעיף 21")
         self.assertEqual(W.find_overrides([a, b, src(3, law="חוק ב", num="2")]), [(2, 1)])
-        self.assertIn("Source 2 overrides source 1", W.format_sources_for_prompt([a, b]))
+        with mock.patch.object(W, "fetch_law_sections", return_value=[]):
+            self.assertIn("Source 2 overrides source 1", W.format_sources_for_prompt([a, b]))
 
     def test_definition_built_from_age_terms(self):
         defs = [src(1, title="פירושים", text="”ילד“ פירושו – מי שלא מלאו לו 16 שנה;\n”נער“ פירושו – ילד או צעיר;\n"

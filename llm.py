@@ -61,7 +61,7 @@ def have_key() -> bool:
         return False
 
 
-def chat_json(model: str, messages: list, params: dict) -> str:
+def chat_json(model: str, messages: list, params: dict, timeout: float = 60) -> str:
     """Call Groq chat completions and return the raw text.
 
     If the API rejects one of the optional params, only that param is removed and
@@ -70,7 +70,7 @@ def chat_json(model: str, messages: list, params: dict) -> str:
     import groq as groq_lib
     from groq import Groq
 
-    client = Groq(api_key=api_key(), max_retries=0, timeout=60)
+    client = Groq(api_key=api_key(), max_retries=0, timeout=timeout)
     params = dict(params)
     for _ in range(len(params) + 1):
         try:

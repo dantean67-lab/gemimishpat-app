@@ -95,9 +95,9 @@ class SectionCheck(unittest.TestCase):
         self.assertEqual(P.read_section_check([entry], [src(1)])[1]["states"], [])
 
     def test_missing_conditions_are_listed_once(self):
-        got = P.add_missing("לא ידוע אם התקיפה עדיין נמשכה.", {
-            2: {"missing": ["האם התקיפה עדיין נמשכה", "האם הכוח היה סביר?"]}, 3: {"missing": ["האם הכוח היה סביר"]}})
-        self.assertEqual(got.split("\n"), ["לא ידוע אם התקיפה עדיין נמשכה.", "לא ברור מהתיאור: האם הכוח היה סביר"])
+        got = P.compose_uncertainty("לא ידוע אם התקיפה עדיין נמשכה.", [], {
+            2: {"missing": ["האם התקיפה עדיין נמשכה", "האם הכוח היה סביר?"]}, 3: {"missing": ["האם הכוח היה סביר"]}}, [])
+        self.assertEqual(got.split("\n"), ["לא כתוב אם הכוח היה סביר", "לא ידוע אם התקיפה עדיין נמשכה."])
 
     def test_coverage_needs_a_stated_rule(self):
         data, *_ = finalize(
@@ -199,8 +199,8 @@ class Defence(unittest.TestCase):
         self.assertEqual(got[1]["missing"], T.DEFENCE_MISSING)
 
     def test_age_is_listed_once(self):
-        got = P.add_missing("", {1: {"missing": [T.AGE_MISSING]}, 2: {"missing": ["האם הילד מתחת לשנים עשר"]}})
-        self.assertEqual(got, T.MISSING_LINE.format(q=T.AGE_MISSING))
+        got = P.compose_uncertainty("", [], {1: {"missing": [T.AGE_MISSING]}, 2: {"missing": ["האם הילד מתחת לשנים עשר"]}}, [])
+        self.assertEqual(got, P.unknown_line(T.AGE_MISSING))
 
 
 class LiveQ1Fixes(unittest.TestCase):
@@ -210,15 +210,22 @@ class LiveQ1Fixes(unittest.TestCase):
     def test_harmed_person_comes_first(self):
         plan = [W._parse_people([{"who": w, "age_group": "minor", "harmed": h}])[0] for w, h in
                 (("הילדה", "דחפו אותה ובעטו בה"), ("הילד", "משכו אותו וזרקו אותו על כיסא"), ("האבא", ""))]
+        plan[1]["did"] = "דחף אותה ובעט בה"
         plan = [P.check_harmed(p, self.Q) for p in plan]
         self.assertIn("HARMED: דחפו אותה ובעטו בה", W.format_people_for_prompt(plan))
         data, *_ = app.finalize_answer({"law_explanation": "זו תקיפה [1].", "people": [
             {"who": "הילדה", "legal_position": "המעשה שלה אינו נחשב תקיפה לפי ההגדרה ב[1]"},
-            {"who": "הילד", "legal_position": "הוא נפגע מהאב, אבל דחף [1]"},
+            {"who": "הילד", "legal_position": "זו תקיפה [1]"},
             {"who": "האבא", "legal_position": "זו תקיפה[1]"}]}, retrieval([src(1)], people=plan), question=self.Q)
         self.assertEqual([p["legal_position"] for p in data["people"]], [
-            "היא הנפגעת: דחפו אותה ובעטו בה. המעשה שלה אינו נחשב תקיפה לפי ההגדרה בחוק [1]",
-            "הוא נפגע מהאב, אבל דחף [1]", "זו תקיפה [1]"])
+            "היא הנפגעת: דחפו אותה ובעטו בה. המעשה שלה אינו נחשב תקיפה לפי ההגדרה בחוק [1]. לפי מה שכתבתם, אין לה אחריות פלילית.",
+            "דחף אותה ובעט בה. אחר כך משכו אותו וזרקו אותו על כיסא. זו תקיפה [1]", "זו תקיפה [1]"])
+
+    def test_person_who_did_something_is_never_called_innocent(self):
+        people = [{"who": "הילד", "legal_position": "ביצע תקיפה [1]"}]
+        for plan in ({"who": "הילד", "harmed": "משכו אותו"},                         # the planner forgot what he did
+                     P.check_harmed({"who": "הילד", "harmed": "משכו אותו", "did": "חנק אותה"}, self.Q)):
+            self.assertEqual(P.describe_harmed(people, [plan]), people)
 
     def test_harm_that_the_user_did_not_describe_is_dropped(self):
         self.assertNotIn("harmed", P.check_harmed({"who": "הילדה", "harmed": "חנקו אותה"}, self.Q))

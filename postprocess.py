@@ -117,12 +117,12 @@ def split_sentences(text: str) -> list:
     return [s.strip() for s in _SENTENCE.findall(text) if s.strip()]
 
 
-def _edit_sentences(value, fn):
+def _edit_sentences(value, fn, split=None):
     """Rebuild every string from fn(sentence); an empty result drops the sentence. Strings
     in which nothing changed are returned as they were."""
 
     def edit(text):
-        before = split_sentences(text)
+        before = (split or split_sentences)(text)
         after = [fn(s) for s in before]
         if after == before:
             return text
@@ -135,25 +135,27 @@ def _edit_sentences(value, fn):
 CLAIM_PARTS = ("short_answer", "law_explanation", "steps", "uncertainty")
 
 
-def _edit_claims(data: dict, fn) -> dict:
-    """Apply fn to every sentence of the answer and tidy up what was emptied."""
+def edit_claims(data: dict, fn, split=None) -> dict:
+    """Apply fn to every sentence of the answer and tidy up what was emptied. An emptied short
+    answer is rebuilt from the first sentence that is left and has a source."""
     out = dict(data)
     for key in CLAIM_PARTS:
         if key in out:
-            out[key] = _edit_sentences(out[key], fn)
+            out[key] = _edit_sentences(out[key], fn, split)
     out["steps"] = [s for s in out.get("steps") or [] if s]
     people = []
     for p in out.get("people") or []:
         if isinstance(p, dict) and p.get("legal_position"):
-            p = {**p, "legal_position": _edit_sentences(p["legal_position"], fn) or T.NO_SECTION_FOR_PERSON}
+            p = {**p, "legal_position": _edit_sentences(p["legal_position"], fn, split) or T.NO_SECTION_FOR_PERSON}
         people.append(p)
     out["people"] = people
     out["who_to_contact"] = [
-        {**c, "why": _edit_sentences(c.get("why", ""), fn)} if isinstance(c, dict) else c
+        {**c, "why": _edit_sentences(c.get("why", ""), fn, split)} if isinstance(c, dict) else c
         for c in out.get("who_to_contact") or []
     ]
     if data.get("short_answer") and not out["short_answer"]:
         rest = split_sentences(as_text(out.get("law_explanation")))
+        rest = [s for s in rest if CITE.search(s)] or rest
         out["short_answer"] = rest[0] if rest else T.NO_CLEAR_ANSWER
     return out
 
@@ -207,7 +209,7 @@ def remove_unfit(data: dict, check: dict) -> dict:
     unfit = {n for n, c in check.items() if c["status"] == "does_not_apply"}
     if not unfit:
         return data
-    return _edit_claims(data, lambda s: "" if unfit & {int(n) for n in CITE.findall(s)} else s)
+    return edit_claims(data, lambda s: "" if unfit & {int(n) for n in CITE.findall(s)} else s)
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +240,7 @@ def check_trivial_act(data: dict, texts: dict) -> dict:
         sentence = CITE.sub(lambda m: "" if int(m[1]) in trivial else m[0], sentence)
         return re.sub(r"\s+(?=[.,;:!?]|$)", "", sentence)
 
-    return _edit_claims(data, fix)
+    return edit_claims(data, fix)
 
 
 MAX_SHORT_WORDS = 40  # the prompt asks for 35
@@ -342,7 +344,7 @@ def uncovered_questions(sub_questions: list, unanswered: list, covered: dict, te
 _UNITS = {
     "יום": "יום", "ימים": "יום", "שעה": "שעה", "שעות": "שעה", "דקות": "דקה", "דקה": "דקה",
     "שבוע": "שבוע", "שבועות": "שבוע", "חודש": "חודש", "חודשים": "חודש", "חדשים": "חודש",
-    "שנה": "שנה", "שנים": "שנה", "אחוז": "אחוז", "אחוזים": "אחוז", "%": "אחוז",
+    "ימי": "יום", "שבועיות": "שבוע", "חודשי": "חודש", "חדשי": "חודש", "שנות": "שנה", "שנה": "שנה", "שנים": "שנה", "אחוז": "אחוז", "אחוזים": "אחוז", "%": "אחוז",
     "שקל": "שקל", "שקלים": "שקל", "₪": "שקל", 'ש"ח': "שקל", "ש״ח": "שקל",
 }
 _PAIRS = {"יומיים": "יום", "שעתיים": "שעה", "שבועיים": "שבוע", "חודשיים": "חודש", "שנתיים": "שנה"}
@@ -368,14 +370,25 @@ def _number(token: str):
     return None
 
 
+# "סעיף 14(ב)", "סעיפים 14א(ג), 14ג(ג) או 14ג1(ג)", "תקנה 3": numbers of sections, not amounts.
+_ONE_SECTION = r"\d+[א-ת]{0,2}\d*(?:\s?\([^()\s]{1,4}\))*(?![\d⁄])"
+_SECTION_NUMBERS = re.compile(
+    rf"(?:סעי(?:ף|פים)|תקנ(?:ה|ות)|פסק(?:ה|אות)|פרט)(?:\s+קט(?:ן|נים))?\s+{_ONE_SECTION}"
+    rf"(?:(?:,\s*|\s+או\s+|\s+ו[-־]?\s*|\s*[-–]\s*){_ONE_SECTION}(?!\s+[א-ת\"״%₪]*(?:יום|ימים|שע|שנ|חוד|שבוע|שקל|ש[\"״]ח|אחוז|%|₪)))*")
+
+
 def quantities(text: str) -> set:
-    """{(value, unit)} for every number with a unit, in digits or in Hebrew words."""
-    tokens = re.findall(r'\d+(?:[.,]\d+)*|%|₪|ש["״]ח|[א-ת]+', text)
+    """{(value, unit)} for every number with a unit, in digits or in Hebrew words. A section
+    number has no unit, whatever word follows it."""
+    text = _SECTION_NUMBERS.sub(" § ", text)
+    tokens = re.findall(r'\d+(?:[.,]\d+)*|%|₪|§|ש["״]ח|[א-ת]+', text)
     out = set()
     for i, tok in enumerate(tokens):
         bare = re.sub(r"^[ושהבלמכ]{1,2}(?=(?:יומיים|שעתיים|שבועיים|חודשיים|שנתיים)$)", "", tok)
         if bare in _PAIRS:
             out.add((2.0, _PAIRS[bare]))
+        if tok not in _UNITS and tok[:1] == "ה" and tok[1:] in _UNITS:
+            tok = tok[1:]  # "14 הימים"
         if tok not in _UNITS or not i:
             continue
         last = _number(tokens[i - 1])
@@ -392,7 +405,8 @@ def quantities(text: str) -> set:
 
 
 def require_quantity_sources(data: dict, texts: dict, question: str) -> dict:
-    """A sentence with a quantity and no citation gets the citation of the source that states
+    """A quantity must be stated, with its unit, by a source that the sentence cites; otherwise the
+    sentence is removed. A sentence with a quantity and no citation gets the citation of the source that states
     it, or is removed. texts maps the numbers of the usable sources to what the model read."""
     stated = {n: quantities(text) for n, text in texts.items()}
     source_words = {
@@ -402,8 +416,12 @@ def require_quantity_sources(data: dict, texts: dict, question: str) -> dict:
 
     def fix(sentence):
         found = {q for q in quantities(sentence) if q[0] not in own_numbers and q != (12.0, "שנה")}
-        if not found or CITE.search(sentence):
+        if not found:
             return sentence
+        own = {int(n) for n in CITE.findall(sentence)}
+        if own:
+            known = set().union(*(stated.get(n, set()) for n in own))
+            return sentence if found <= known else ""
         # Two sources can state the same number (14 days to cancel, 14 days to refund): take the
         # one that shares the most words with the sentence, or both when it is a close call.
         words = set().union(*(_roots(w) for w in re.findall(r"[א-ת]{3,}", sentence)))
@@ -415,7 +433,7 @@ def require_quantity_sources(data: dict, texts: dict, question: str) -> dict:
         m = re.search(r"[.!?;]*$", sentence)
         return f"{sentence[:m.start()]} {cite}{m[0]}"
 
-    return _edit_claims(data, fix)
+    return edit_claims(data, fix)
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +507,10 @@ def fix_number_gender(value):
 
 
 _LEADING_CITE = re.compile(r"^(?:לפי|על[- ]פי)\s+(\[\d+\])\s*,?\s*")
+_CITE_AS_SUBJECT = re.compile(
+    r"ב?((?:חוק|פקודת|תקנות) [^\[\],.;]{2,40}?),?\s*(\[\d+\])\s+(?=(?:מאפשר|קובע|מתיר|אוסר|מחייב|מגדיר|נותן|מורה|דורש|אומר)(?![א-ת]))")
+_PERSON_ALLOWED = re.compile(
+    r"(?<![א-ת])(ו?)ה(אבא|אב|אמא|הורה|ילדה|ילד|נערה|נער|מורה|מדריך|מעסיק|צרכן|קונה)\s+(מותר|אסור)(?=\s+(?:היה\s+)?ל[א-ת])")
 _TRAILING_CITE = re.compile(r",?\s+(?:לפי|על[- ]פי)\s+((?:\[\d+\]\s*)+)([.!?;]?)$")
 _SAME_SECTION = re.compile(r"(לפי|על[- ]פי)\s+(?:אותו|אותה)\s+(?:סעיף|תקנה)")
 
@@ -498,6 +520,18 @@ def fix_citation_wording(value):
 
     def fix(sentence):
         sentence = _SAME_SECTION.sub(r"\1 החוק", sentence)
+        sentence = _PERSON_ALLOWED.sub(r"\1ל\2 \3", sentence)  # "האב מותר ל" -> "לאב מותר ל"
+        # "לפי [1] ו-34י [2]": a section number without the word "סעיף" means nothing here
+        sentence = re.sub(r"\s*(?<![\d⁄])(?:ו[-‑־]?)?\d{1,3}[א-ת]{1,2}\d?(?![א-ת\d])(?=\s*(?:\[|[.,;]|$))", "", sentence)
+        sentence = re.sub(r"(?<=[א-ת])\s+(?:לפי|על[- ]פי)\s+(?=\[\d+\]\s*\[)", " ", sentence)
+        named = re.search(r"\s+(?:לפי|על[- ]פי)\s+(\[\d+\])(?=\s*:)", sentence)
+        if named and named[1] in sentence[named.end():]:  # "חובה לפי [2]: הפסקה [2]"
+            sentence = sentence[:named.start()] + sentence[named.end():]
+        m = _CITE_AS_SUBJECT.search(sentence)
+        if m:  # "בחוק הגנת הצרכן, [3] מאפשר לבטל [3]." -> "חוק הגנת הצרכן מאפשר לבטל [3]."
+            sentence = f"{sentence[:m.start()]}{m[1]} {sentence[m.end():]}"
+            if m[2] not in sentence:
+                sentence = re.sub(r"\s*([.!?;]?)$", rf" {m[2]}\1", sentence, count=1)
         sentence = _TRAILING_CITE.sub(r" \1\2", sentence)
         m = _LEADING_CITE.match(sentence)
         if not m:
@@ -552,6 +586,169 @@ def is_mentioned(who: str, question: str) -> bool:
     return bool(first) and any(_roots(first[0]) & _roots(w) for w in re.findall(r"[א-ת]+", question))
 
 
+_KEEP_READY = "יעמידו לרשות העוסק"
+_FAULT = re.compile(r"שבור|שבר|פגום|פגומ|פגם|מקולקל|התקלקל|תקול|לא (?:עובד|תקין|פועל)|קרוע|סדוק|נזק|אחר ממה|לא מה ש")
+_BOUGHT = re.compile(r"(?:הזמנתי|הזמנו|קניתי|קנינו|רכשתי|רכשנו|קיבלתי|קיבלנו)\s+(?:את\s+)?ה?([א-ת]{3,})")
+
+
+def fix_return_item(data: dict, sources: list, question: str) -> dict:
+    """When a deal is cancelled because of a fault, the law has the buyer keep the product ready
+    for the dealer where it was delivered. A sentence about sending it back is corrected."""
+    n = next((s["n"] for s in sources if _KEEP_READY in s["text"]), None)
+    if n is None or not _FAULT.search(question):
+        return data
+    names = {"מוצר", "נכס", "פריט", "חבילה", "סחורה", "ממכר", "טובין", *_BOUGHT.findall(question)}
+    item = rf"(?:ה?(?:{'|'.join(map(re.escape, sorted(names)))})|אות[והםן])(?:\s+ה?(?:שבור|פגומ|פגום|תקול|מקולקל)[א-ת]*)?"
+    back = (rf"(?:ו?(?:ל|ש|מ|ת|נ|י)?(?:החזיר|השיב|שלוח|חזיר|שיב|שלח)[ויםה]*|ול?השיב|[ולב]*(?:החזרת|החזרה של|שליחת|שליחה של))"
+            rf"\s+(?:(?:אלי[א-ת]*|ל[א-ת]+|בחזרה|חזרה|בדואר)\s+){{0,2}}(?:את\s+)?{item}(?![א-ת])"
+            rf"|[ול]*(?:קבל|קבלת|אסוף|קבלו|יקבל)\s+(?:את\s+)?{item}\s+(?:בחזרה|חזרה)")
+    sends = re.compile(rf"(?<![א-ת])(?:{back})(?:\s+(?:בחזרה|חזרה|למוכר|לחברה|לעסק|לעוסק|לחנות|לאתר))*")
+    aside = re.compile(rf",?\s+(?:כולל|תוך|לרבות|בתמורה ל|לאחר|אחרי|עם|ו?ל?(?:דרוש|בקש)(?:\s+מ[א-ת]+)?)\s*(?:את\s+)?{sends.pattern.replace('(?<![א-ת])', '', 1)}")
+
+    def wrong(s):
+        return sends.search(s) and not (re.search("אות[והםן]", sends.search(s)[0]) and re.search("כסף|תשלום|סכום", s))
+
+    def cut(s):
+        return aside.sub("", s) if wrong(s) else s
+
+    def with_rule(s):
+        if not wrong(s):
+            return s
+        rule = f"{T.KEEP_ITEM_LAW} [{n}]."
+        return rule if wrong(cut(s)) else f"{cut(s)} {rule}"  # the rest of the sentence was fine
+
+    def without(s):
+        s = cut(s)
+        return "" if wrong(s) else s
+
+    out = dict(data)
+    steps = [f"{T.KEEP_ITEM_STEP} [{n}]" if isinstance(s, str) and wrong(cut(s)) else cut(s) if isinstance(s, str) else s
+             for s in data.get("steps") or []]
+    out["steps"] = list(dict.fromkeys(steps)) if all(isinstance(s, str) for s in steps) else steps
+    law = split_sentences(_edit_sentences(as_text(data.get("law_explanation")), with_rule))
+    out["law_explanation"] = " ".join(dict.fromkeys(law)) if law else data.get("law_explanation", "")
+    rest = edit_claims({**out, "steps": []}, without)
+    return {**rest, "law_explanation": out["law_explanation"], "steps": out["steps"]}
+
+
+_DELIVERY = r"(?:עלו(?:ת|יות)|דמי|הוצאות|מחיר)\s+ה?(?:משלוח|הובלה|שילוח)"
+_DELIVERY_ASIDE = re.compile(rf",?\s+(?:כולל|לרבות|וגם|ואת|ו)\s*(?:את\s+)?{_DELIVERY}(?:\s+ה?(?:מקורי|ראשוני)[א-ת]*)?")
+
+
+def drop_delivery_costs(data: dict, sources: list) -> dict:
+    """No claim about delivery costs unless one of the sections speaks of them."""
+    if any(re.search("משלוח|הובלה|שילוח", s["text"]) for s in sources):
+        return data
+
+    def fix(s):
+        s = _DELIVERY_ASIDE.sub("", s)
+        return "" if re.search(_DELIVERY, s) else s
+
+    return edit_claims(data, fix) if any(re.search(_DELIVERY, t) for t in _strings(data)) else data
+
+
+def finish(data: dict, sources: list, question: str) -> dict:
+    """The rules that must hold for whatever is shown, so they run again after the
+    faithfulness check has changed the text. Renumbering comes after this."""
+    data = require_defence_condition(data, {s["n"]: s["text"] for s in sources if s.get("open")})
+    data = check_trivial_act(data, {s["n"]: s["text"] for s in sources})
+    data = drop_delivery_costs(fix_return_item(data, sources, question), sources)
+    if "דחף" in question:  # a slip the model makes: "dismissal" for "push"
+        data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])(ו?ה?)הדחה(?![א-ת])", r"\1דחיפה", s))
+    data = {k: (strip_templates(plural_address(v)) if k in CITED_PARTS else v) for k, v in data.items()}
+    data["steps"] = [s for s in uncite_advice(data.get("steps") or []) if s]
+    data["short_answer"] = limit_citations(as_text(data.get("short_answer")))
+    return data
+
+
+# ---------------------------------------------------------------------------
+# No template text on the page
+# ---------------------------------------------------------------------------
+_DOTS = r"(?:\.{3,}|…)"
+_TEMPLATE_TEXT = re.compile(
+    rf"\s*\([^()\n]*{_DOTS}[^()\n]*\)"                      # "(רק אם...)"
+    rf"|,?\s*(?<![א-ת])(?:רק אם|אלא אם|אם|כאשר|כמו|כולל|או)\s*{_DOTS}(?:\s*/\s*(?:אם\s*)?{_DOTS})?"
+    r"|\{[^{}\n]*\}|<[^<>\n]*>|\[(?:n|N|\.+|…|מספר)\]")
+
+
+def strip_templates(value):
+    """Remove pieces of a prompt pattern that the model copied instead of filling in."""
+
+    def fix(text):
+        out = _TEMPLATE_TEXT.sub("", text)
+        out = re.sub(rf"\s*{_DOTS}", "", out)
+        if out == text:
+            return text
+        return re.sub(r"[ \t]{2,}", " ", re.sub(r"\s+([,.;:!?])", r"\1", out)).strip()
+
+    return _map_strings(value, fix)
+
+
+# ---------------------------------------------------------------------------
+# The reader is addressed in the plural
+# ---------------------------------------------------------------------------
+_PAST = {w: w + "ם" for w in (
+    "קיבלת שילמת ביטלת קנית רכשת שלחת ביקשת הודעת פנית חתמת כתבת סיפרת עשית היית רצית ראית גילית "
+    "נפגעת הותקפת פוטרת עבדת הגשת מסרת פתחת החזרת דיברת תיעדת צילמת בחרת הסכמת נתת").split()}
+_AMBIGUOUS_PAST = {"הזמנת", "החזרת", "מסרת", "פתחת", "הודעת", "נפגעת", "פנית", "הסכמת", "בחרת", "הותקפת"}  # also nouns or "she"
+_FUTURE = {
+    "תוכל": "תוכלו", "תוכלי": "תוכלו", "תרצה": "תרצו", "תרצי": "תרצו", "תצטרך": "תצטרכו", "תצטרכי": "תצטרכו",
+    "תקבל": "תקבלו", "תקבלי": "תקבלו", "תשלם": "תשלמו", "תשלמי": "תשלמו", "תבטל": "תבטלו", "תבטלי": "תבטלו",
+    "תפנה": "תפנו", "תפני": "תפנו", "תחליט": "תחליטו", "תחליטי": "תחליטו", "תודיע": "תודיעו", "תודיעי": "תודיעו",
+    "תבקש": "תבקשו", "תבקשי": "תבקשו", "תשלח": "תשלחו", "תשלחי": "תשלחו", "תגיש": "תגישו", "תגישי": "תגישו",
+}
+_POSSESSIVE = {"שלך": "שלכם", "אותך": "אתכם", "עליך": "עליכם", "עלייך": "עליכם", "אליך": "אליכם", "אלייך": "אליכם",
+               "ממך": "מכם", "בשבילך": "בשבילכם", "לך": "לכם", "אצלך": "אצלכם", "איתך": "איתכם", "עצמך": "עצמכם",
+               "לעצמך": "לעצמכם", "זכותך": "זכותכם", "ברשותך": "ברשותכם", "בידך": "בידכם", "כספך": "כספכם"}
+_ABLE = {"יכול": "יכולים", "יכולה": "יכולים", "רשאי": "רשאים", "רשאית": "רשאים", "זכאי": "זכאים", "זכאית": "זכאים",
+         "צריך": "צריכים", "צריכה": "צריכים", "חייב": "חייבים", "חייבת": "חייבים", "רוצה": "רוצים"}
+_YOU_ARE = re.compile(rf"(?<![א-ת])([ושכ]{{0,2}})(?:אתה|את)(\s+(?:לא\s+|גם\s+|עדיין\s+)?)({'|'.join(_ABLE)})(?![א-ת])")
+_YOU = re.compile(r"(?<![א-ת])([ושכ]{0,2})אתה(?![א-ת])")
+_SINGULAR = re.compile(rf"(?<![א-ת])([ושכ]{{0,2}})({'|'.join(sorted({*_PAST, 'הזמנת', *_FUTURE, *_POSSESSIVE}, key=len, reverse=True))})(?![א-ת])")
+_LAW_QUOTE = re.compile(r'(”[^“\n]*“|“[^”\n]*”|(?<![א-ת])"[^"\n]{2,}"(?![א-ת]))')
+_BEFORE_YOU = {"אם", "אז", "גם", "כך", "כי", "לא", "כבר", "ואז", "ואם", "עדיין", "רק", "כאשר", "אחרי", "לאחר", "מה", "עד"}
+
+
+def _to_plural(text: str) -> str:
+    text = _YOU_ARE.sub(lambda m: f"{m[1]}אתם{m[2]}{_ABLE[m[3]]}", text)
+    text = _YOU.sub(r"\1אתם", text)
+
+    def swap(m):
+        prefix, word = m[1], m[2]
+        if word in _POSSESSIVE:
+            return prefix + _POSSESSIVE[word]
+        before = re.findall(r"[א-ת]+|[^א-תs\s]", text[: m.start()])
+        # "היא תוכל", "הזמנת מוצר": the same letters are also "she will" and nouns.
+        ours = not before or not re.match("[א-ת]", before[-1]) or before[-1] in _BEFORE_YOU
+        if ours and before and before[-1] == "לא" and len(before) > 1 and re.match("ה[א-ת]", before[-2]):
+            ours = False
+        if word in _FUTURE:
+            return prefix + _FUTURE[word] if ours or prefix else m[0]
+        if word in _AMBIGUOUS_PAST:
+            after = text[m.end():].lstrip()
+            verb = after.startswith("את ") or "ש" in prefix or (bool(before) and before[-1] in _BEFORE_YOU)
+            return prefix + word + "ם" if verb else m[0]
+        return prefix + word + "ם"
+
+    return _SINGULAR.sub(swap, text)
+
+
+def plural_address(value):
+    """"אם קיבלת, תוכל לבטל" -> "אם קיבלתם, תוכלו לבטל". Quotes from the law stay as they are."""
+
+    def fix(text):
+        text = re.sub(r"(?<![א-ת])ו(?:לידע|ליידע|לידיע)(?![א-ת])", "וליידע", text)
+        text = re.sub(r"(?<![א-ת])לידע(?![א-ת])", "ליידע", text)
+        return "".join(part if i % 2 else _to_plural(part) for i, part in enumerate(_LAW_QUOTE.split(text)))
+
+    return _map_strings(value, fix)
+
+
+def singular_address(value) -> list:
+    """Singular forms that are still there, for the live test."""
+    return [t for t in _strings(value) if plural_address(t) != t]
+
+
 def is_profession(name: str) -> bool:
     """"עורך דין", "רופא משפחה"; not "לשכת עורכי הדין", which is a body."""
     return any(re.match(rf"\s*ה?{re.escape(p)}(?![א-ת])", str(name)) for p in T.PROFESSIONS)
@@ -566,36 +763,124 @@ _SAYS_HARMED = re.compile(r"(?<![א-ת])[והש]*(?:נפגע|נפגעת|נפגע
 
 
 def check_harmed(person: dict, question: str) -> dict:
-    """Keep "harmed" only when it is made of the user's own words."""
-    known = set().union(*(_roots(w) for w in re.findall(r"[א-ת]+", question)))
-    words = [w for w in re.findall(r"[א-ת]{2,}", person.get("harmed", ""))
-             if w not in _PLAIN_WORDS and not _ABOUT_HER.fullmatch(w) and not _ABOUT_HIM.fullmatch(w)]
-    if words and all(_roots(w) & known for w in words):
-        return person
-    return {k: v for k, v in person.items() if k != "harmed"}
+    """Keep "did" and "harmed" only when they are made of the user's own words."""
+    known = set().union(set(), *(_roots(w) for w in re.findall(r"[א-ת]+", question)))
+
+    def own(clause):
+        words = [w for w in re.findall(r"[א-ת]{2,}", clause)
+                 if w not in _PLAIN_WORDS and not _ABOUT_HER.fullmatch(w) and not _ABOUT_HIM.fullmatch(w)]
+        return bool(words) and all(_roots(w) & known for w in words)
+
+    out = {k: v for k, v in person.items() if k not in ("did", "harmed", "ordinary") or own(v)}
+    if "did" in person and "did" not in out:
+        out["did_unclear"] = True  # they did something, so "harmed first" would be wrong
+    return out
 
 
-def describe_harmed(people: list, planned: list) -> list:
-    """Open the position of each harmed person with what was done to them, unless the
-    model's first sentence already says they were harmed."""
+_FEMALE = {"ילדה", "נערה", "אמא", "אם", "אישה", "חברה", "תלמידה", "אחות", "בת", "מדריכה", "סבתא", "שכנה", "גננת", "מנהלת"}
 
-    def name(who):
-        words = re.findall(r"[א-ת]+", str(who))
-        return re.sub(r"^ה(?=[א-ת]{2})", "", words[0]) if words else ""
+
+def bare_name(who) -> str:
+    words = re.findall(r"[א-ת]+", str(who))
+    name = re.sub(r"^ה(?=[א-ת]{2})", "", words[0]) if words else ""
+    return {"אבא": "אב", "אימא": "אמא"}.get(name, name)
+
+
+def infer_harmed(people: list) -> list:
+    """The planner often says what someone did but not to whom. "דחף אותה" with one girl in the
+    story means her; "משך את הילד" names him. When it is not clear, nothing is added."""
+    out = [dict(p) for p in people]
+    names = [bare_name(p["who"]) for p in out]
+    for i, actor in enumerate(out):
+        did = actor.get("did")
+        if not did:
+            continue
+        named = [j for j in range(len(out)) if j != i and re.search(rf"(?<![א-ת])[בל]?ה?{names[j]}(?![א-ת])", did)]
+        if not named:
+            her, him = _ABOUT_HER.search(did), _ABOUT_HIM.search(did)
+            if bool(her) != bool(him):
+                named = [j for j in range(len(out)) if j != i and (names[j] in _FEMALE) == bool(her)]
+        if len(named) == 1 and not out[named[0]].get("harmed"):
+            out[named[0]]["harmed"] = f"{actor['who']} {did}"
+    return out
+
+
+def _did_wrong(position: str) -> bool:
+    """The model says this person did something, even if the planner did not."""
+    return any(
+        re.search(r"(?<![א-ת])[ושה]*(?:ביצע|ביצעה|תקף|תקפה|דחף|דחפה|בעט|בעטה|אחראי|אחראית|נושא|נושאת)(?![א-ת])", s)
+        and not re.search(r"(?<![א-ת])[וש]?(?:לא|אינו|אינה|אין)(?![א-ת])", s) and not _SAYS_HARMED.search(s)
+        for s in split_sentences(position))
+
+
+_FORCE = re.compile(r"(?<![א-ת])ו?(?:דחפ?|דחפה|דחף|בעט|בעטה|הכה|היכה|הכתה|משך|משכה|זרק|זרקה|תפס|תפסה|הרביץ|הרביצה|סטר|סטרה)(?![א-ת])")
+
+
+def _force_position(person: dict, sources: list) -> str:
+    """The legal position of someone who used force, from the sections alone. Used when the
+    model's own sentence was removed."""
+    assault = next((s["n"] for s in sources if "הרי זו תקיפה" in s["text"]), None)
+    if assault is None or not _FORCE.search(person.get("did", "")):
+        return ""
+    out = f"{T.FORCE_POSITION} [{assault}]."
+    if person.get("age_group") == "adult":
+        defence = next((s["n"] for s in sources if is_defence(s["text"])), None)
+        return f"{out} {T.DEFENCE_POSITION.format(cite=f'[{defence}]')}" if defence else out
+    age = next((s["n"] for s in sources if "לא יישא אדם באחריות" in s["text"] and "מלאו לו שתים עשרה" in s["text"]), None)
+    line = T.UNDER_12_GIRL if bare_name(person["who"]) in _FEMALE else T.UNDER_12_BOY
+    return f"{out} {line} [{age}]." if age else out
+
+
+_LEGAL_WORDS = re.compile(r"\[\d+\]|תקיפה|אחריות|אחראי|עבירה|עברה|עונש|פטור|מותר|אסור|חוק|זכאי|רשאי|חייב")
+
+
+def describe_harmed(people: list, planned: list, sources: list = ()) -> list:
+    """Someone who did nothing wrong and was harmed is described first as the one harmed.
+    Someone who also did something is described in the order of events: what they did, what was
+    then done to them, their legal position."""
+
+    def says(text, clause):
+        words = [w for w in re.findall(r"[א-ת]{3,}", clause) if w not in _PLAIN_WORDS and not w.startswith("אות")]
+        known = set().union(set(), *(_roots(w) for w in re.findall(r"[א-ת]+", text)))
+        return all(_roots(w) & known for w in words)
 
     by_name = {}
     for p in planned:
-        by_name.setdefault(name(p["who"]), []).append(p.get("harmed", ""))
+        by_name.setdefault(bare_name(p["who"]), []).append(p)
     out = []
     for p in people:
-        harm = by_name.get(name(p.get("who")), []) if isinstance(p, dict) else []
-        if len(harm) == 1 and harm[0]:  # two people with the same name: do not guess
-            position = as_text(p.get("legal_position"))
-            first = (split_sentences(position) or [""])[0]
-            if not _SAYS_HARMED.search(first):
-                title = "היא הנפגעת" if _ABOUT_HER.search(harm[0]) else (
-                    "הוא נפגע" if _ABOUT_HIM.search(harm[0]) else "מי שנפגע")
-                p = {**p, "legal_position": f"{title}: {harm[0]}. {position}".strip()}
+        found = by_name.get(bare_name(p.get("who")), []) if isinstance(p, dict) else []
+        plan = found[0] if len(found) == 1 else {}  # two people with the same name: do not guess
+        harmed, did = plan.get("harmed"), plan.get("did")
+        position = as_text(p.get("legal_position")) if isinstance(p, dict) else ""
+        empty = position == T.NO_SECTION_FOR_PERSON
+        if empty and harmed and not did:
+            position = ""
+        elif did and (empty or not _LEGAL_WORDS.search(position)):  # nothing, or only the story
+            rebuilt = _force_position(plan, list(sources))
+            if rebuilt:
+                position = rebuilt
+                p = {**p, "legal_position": position}
+        if harmed and did:
+            if not (says(position, did) and says(position, harmed)):
+                p = {**p, "legal_position": f"{did}. אחר כך {harmed}. {position}".strip()}
+        elif harmed and not plan.get("did_unclear") and not _did_wrong(position):
+            her = bare_name(p["who"]) in _FEMALE or bool(_ABOUT_HER.search(harmed))
+            ordinary = plan.get("ordinary", "")
+            first, *rest = split_sentences(position) or [""]
+            if _SAYS_HARMED.search(first) and not says(first, harmed) and len(first.split()) <= 6 and not CITE.search(first):
+                position = " ".join(rest)  # "היא נפגעה בתקיפה;" does not say what happened
+            if not (_SAYS_HARMED.search(first) and says(position, harmed)):
+                title = "היא הנפגעת" if her else "הוא הנפגע"
+                position = f"{title}: {harmed}. {position}".strip()
+            denied = re.search(r"(?:אין|לא|אינה|אינו)\s[^.]*(?:אחריות|עבירה|עברה|אחראית|אחראי|אשמה)", position)
+            if not denied or ordinary and not says(position, ordinary):
+                if ordinary:  # the full line replaces a bare "אין עליה אחריות פלילית."
+                    position = " ".join(s for s in split_sentences(position) if not (
+                        len(s.split()) <= 5 and re.match(r"אין (?:עליה|עליו|לה|לו) אחריות", s)))
+                line = T.HARMED_NO_OFFENCE.format(him="לה" if her else "לו", act=f" על כך ש{ordinary}" if ordinary else "")
+                position = f"{position.rstrip(' .;')}. {line}."
+            p = {**p, "legal_position": position}
         out.append(p)
     return out
 
@@ -656,39 +941,89 @@ def as_text(value) -> str:
     return "\n".join(s.strip() for s in _strings(value) if s.strip())
 
 
-MAX_MISSING = 4
+MAX_UNCERTAIN = 4
+_ADVICE = re.compile(r"משטרה|תלונה|עורכ?ת? דין|עו[\"״]ד|ייעוץ|רווחה")
 
 
-def add_missing(uncertainty, check: dict) -> str:
-    """Add what the story leaves open for the sections that depend on it: short, no repeats."""
-    lines = split_sentences(as_text(uncertainty))
-    seen = [_content_words(line) for line in lines]
-    added = []
-    age_said = any(_UNDER_12.search(line) for line in lines)
-    for item in (m for c in check.values() for m in c["missing"]):
-        words = _content_words(item)
-        if len(item) > 110 or not words or len(added) >= MAX_MISSING:
+def uncite_advice(steps: list) -> list:
+    """Going to the police or to a lawyer is advice, not something a section says, so a citation
+    there is misleading."""
+    def fix(s):
+        if not isinstance(s, str) or not _ADVICE.search(s) or quantities(s) or _UNDER_12.search(s):
+            return s
+        return re.sub(r"\s*\[\d+\]", "", s)
+
+    return [fix(s) for s in steps]
+
+
+_PINNED = {*T.DEFENCE_MISSING, T.AGE_MISSING}  # open conditions that code knows to be decisive
+
+# Something the user can still do, or an answer to it. That it has not happened is not a doubt.
+_ACTION = re.compile(
+    r"(?<![א-ת])[וש]?(?:ביטל[א-ת]*|בוטל[א-ת]*|יבטל[א-ת]*|הודיע[א-ת]*|יודיע[א-ת]*|הודעת[א-ת]*|שלח[א-ת]*|נשלח[א-ת]*|"
+    r"הגיש[א-ת]*|הגשת[א-ת]*|הוגש[א-ת]*|פנה|פנו|פנתה|פניתם|התלוננ[א-ת]*|התלונן|דרש[א-ת]*|ביקש[א-ת]*|תיעד[א-ת]*|צילמ[א-ת]*|"
+    r"(?:נתנ|מסר|נמסר|קיבל|התקבל)[א-ת]*\s+(?:[א-ת]+\s+)?(?:את\s+)?ה?(?:הודעה|ביטול|החזר|אישור|תלונה)[א-ת]*)(?![א-ת])")
+_ASKS = re.compile(r"^(?:אם|כמה|מתי|מה|מי|איפה|היכן|איך|באיזה|באיזו|לאיזה|בן כמה|בת כמה|בני כמה)(?![א-ת])")
+_ABOUT_AGE = re.compile(r"(?<![א-ת])[בהלמ]?(?:גיל[א-ת]*|בן כמה|בת כמה|בני כמה)(?![א-ת])")
+
+
+def unknown_line(item: str) -> str:
+    """"האם המוכר ישראלי?" -> "לא כתוב אם המוכר ישראלי"."""
+    item = re.sub(r"^(?:לא (?:כתוב|ידוע|ברור|צוין)(?: מהתיאור)?[:,]?\s*)", "", item.strip(" .?"))
+    item = re.sub(r"^האם\s+", "אם ", item)
+    return T.UNKNOWN_LINE.format(q=item if _ASKS.match(item) else f"אם {item}")
+
+
+def key_unknowns(plan: dict, sources: list, question: str) -> list:
+    """The planner's unknowns that are worth showing, or the usual ones for this kind of deal."""
+    age_given = re.search(r"(?:בן|בת|גיל)\s+(?:ה[-־ ]?)?\d", question)
+    found = [u for u in plan.get("key_unknowns") or []
+             if not _ACTION.search(u) and not (age_given and _ABOUT_AGE.search(u))]
+    if not found:
+        found = [u for s in sources for u in T.DEFAULT_UNKNOWNS.get(s["section_title"], [])]
+    return found[:3]
+
+
+def compose_uncertainty(text, unknowns: list, check: dict, unanswered: list) -> str:
+    """At most MAX_UNCERTAIN lines, without repeats: facts that would change the answer, open
+    conditions of the sections, the model's own remarks, questions with no section. The first
+    remark and the first unanswered question always get a place."""
+    remarks = [unknown_line(s) if s.startswith("האם") and not re.search("משפיע|תלוי", s) else s for s in split_sentences(as_text(text))]
+    groups = [
+        [unknown_line(u) for u in unknowns],
+        [unknown_line(m) for c in check.values() for m in c["missing"] if len(m) <= 110],
+        remarks,
+        [T.UNANSWERED_LINE.format(q=q) for q in unanswered],
+    ]
+    pinned = [unknown_line(m) for c in check.values() for m in c["missing"] if m in _PINNED]
+    groups[0] = list(dict.fromkeys(pinned + ([] if len(set(pinned)) >= 3 else groups[0])))
+    groups[:3] = [[s for s in g if not _ACTION.search(s)] for g in groups[:3]]
+    if any(_UNDER_12.search(s) for g in groups[:3] for s in g):  # it says more than "בן כמה הילד"
+        groups[0] = [s for s in groups[0] if _UNDER_12.search(s) or not _ABOUT_AGE.search(s)]
+    chosen, seen, age_said = [], [], False
+    candidates = [(place, i, s) for place, g in enumerate(groups) for i, s in enumerate(g)]
+    first = [c for c in candidates if c[1] == 0 and c[0] >= 2]
+    first += [c for c in candidates if c[0] == 0][: MAX_UNCERTAIN - len(first)]
+    if pinned:  # so that the model's remark is compared with them
+        first = [c for c in candidates if c[0] == 0][: MAX_UNCERTAIN - 1] + first
+    for c in first + candidates:
+        words = _content_words(c[2])
+        about_12 = bool(_UNDER_12.search(c[2]))
+        if c in chosen or len(chosen) >= MAX_UNCERTAIN or not words or about_12 and age_said:
             continue
-        if _UNDER_12.search(item):  # one line about the age is enough, in whatever words
-            if age_said:
-                continue
-            age_said = True
-        if any(len(words & old) >= 0.6 * len(words) for old in seen):
+        if c[0] == 2 and seen and len(words & set().union(*seen)) >= 0.5 * len(words):
+            continue  # a remark that only repeats the lines above it
+        if c[0] < 3 and any(len(words & old) >= 0.6 * min(len(words), len(old)) for old in seen):
             continue
+        age_said = age_said or about_12
         seen.append(words)
-        added.append(T.MISSING_LINE.format(q=item.rstrip("?")))
-    return "\n".join(filter(None, [as_text(uncertainty), *added]))
+        chosen.append(c)
+    return "\n".join(s for _, _, s in sorted(chosen))
 
 
 def _content_words(text: str) -> set:
-    skip = _PLAIN_WORDS | {"האם", "אם", "היה", "היתה", "הייתה", "ברור", "ידוע"}
+    skip = _PLAIN_WORDS | {"כתוב", "האם", "אם", "היה", "היתה", "הייתה", "ברור", "ידוע"}
     return {re.sub(r"^[ושהבלמכ](?=[א-ת]{3})", "", w) for w in re.findall(r"[א-ת]{2,}", text) if w not in skip}
-
-
-def add_unanswered(uncertainty, sub_questions: list) -> str:
-    """Add a line for every practical question with no matching section."""
-    lines = [as_text(uncertainty)] + [T.UNANSWERED_LINE.format(q=q) for q in sub_questions]
-    return "\n".join(line for line in lines if line)
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import requests
 import streamlit as st
 
 import config_texts as T
+import faithfulness as F
 import postprocess as P
 import sources_wikisource as W
 from llm import RateLimited, chat_json, retry_once
@@ -730,17 +731,16 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
     has_minor = any(p.get("age_group") in ("minor", "unknown") for p in plan.get("people", []))
     data = sanitize_answer(data, has_minor, P.is_employment(plan, sources))
     data = P.fix_citation_wording(P.fix_number_gender(P.fix_under_12(P.remove_unfit(data, check))))
-    data = P.require_defence_condition(data, {
-        s["n"]: s["text"] for s in sources if check.get(s["n"], {}).get("status") == "depends"
-    })
+    sources = [{**s, "open": check.get(s["n"], {}).get("status") == "depends"} for s in sources]
+    data = P.require_defence_condition(data, {s["n"]: s["text"] for s in sources if s["open"]})
     if question:
         for p in data["people"]:
             if isinstance(p, dict) and p.get("who"):
                 p["who"] = P.own_words_label(p["who"], question)
 
-        data["people"] = P.describe_harmed(data["people"], plan.get("people", []))
-    data = P.check_trivial_act(data, {s["n"]: s["text"] for s in sources})
-
+        data["people"] = P.describe_harmed(
+            data["people"], plan.get("people", []),
+            [s for s in sources if check.get(s["n"], {}).get("status") != "does_not_apply"])
     # A refusal, an off-topic question or a self-harm message gets no legal extras.
     words = []
     if not self_harm and (P.as_text(data.get("law_explanation")) or data["steps"]):
@@ -753,12 +753,13 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
         }
         data = P.require_quantity_sources(data, usable, question)
         check = {n: {**c, "missing": clean(c["missing"])} for n, c in check.items()}
-        data["uncertainty"] = P.add_missing(data["uncertainty"], check)
         unanswered = P.uncovered_questions(plan.get("sub_questions", []), retrieval["unanswered"], covered, usable)
-        data["uncertainty"] = P.add_unanswered(data["uncertainty"], clean(unanswered))
+        fitting = [s for s in sources if s["n"] in usable]
+        data["uncertainty"] = P.compose_uncertainty(
+            data["uncertainty"], clean(P.key_unknowns(plan, fitting, question)), check, clean(unanswered))
         words = clean(plan.get("search_words", []))
+    data = P.finish(data, [s for s in sources if check.get(s["n"], {}).get("status") != "does_not_apply"], question)
     # Last: the steps above may remove a citation, and that must not leave a gap.
-    data["short_answer"] = P.limit_citations(P.as_text(data.get("short_answer")))
     data, cited, uncited = P.renumber_citations(data, sources)
     return data, cited, uncited, words
 
@@ -975,7 +976,10 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
             if raw is not None:
                 data = parse_answer(raw)
                 if data is not None:
-                    render_answer(*finalize_answer(data, retrieval, flags["self_harm"], q))
+                    result = finalize_answer(data, retrieval, flags["self_harm"], q)
+                    with st.spinner("🔍 בודק את התשובה מול נוסח החוק..."):
+                        result = F.verify_answer(result, q, retrieval["plan"].get("people", []))
+                    render_answer(*result)
                 elif raw.strip():
                     text = clean_citations(P.strip_urls(strip_phones(raw)[0]), {s["n"] for s in usable})[0]
                     data, cited, uncited = P.renumber_citations({"law_explanation": text}, sources)
