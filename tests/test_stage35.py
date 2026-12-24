@@ -62,17 +62,37 @@ class SectionCheck(unittest.TestCase):
                 retrieval([src(1), src(2)]))
             self.assertEqual(data["short_answer"], want)
 
-    def test_fit_without_facts_is_unfit(self):
+    def test_unknown_facts_do_not_remove_a_section(self):
         got = P.read_section_check([check(1, "applies", facts=""), check("[2]", "depends", facts="אין"),
                                     check(3, "depends", facts="", states=[1]), check(9, "applies"), {"id": 3, "status": "maybe"}, "x"],
                                    [src(1), src(2), src(3)])
         self.assertEqual({n: c["status"] for n, c in got.items()},
-                         {1: "does_not_apply", 2: "does_not_apply", 3: "depends"})
+                         {1: "depends", 2: "depends", 3: "depends"})
+
+    def test_rejection_for_an_open_condition_is_conditional(self):
+        entry = [check(1, "does_not_apply", missing=["האם הנכס התקבל לפני פחות מ-14 ימים"])]
+        self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [2]}])[1],
+                         {"status": "depends", "missing": ["האם הנכס התקבל לפני פחות מ-14 ימים"], "states": [2]})
+        self.assertEqual(P.read_section_check(entry, [src(1)])[1]["status"], "does_not_apply")
+        entry[0]["missing"] = []
+        self.assertEqual(P.read_section_check(entry, [{**src(1), "answers": [2]}])[1]["status"], "does_not_apply")
+
+    def test_age_exemption_is_open_until_an_age_is_given(self):
+        sec = {**src(1, num="34ו", text="לא יישא אדם באחריות פלילית בשל מעשה שעשה בטרם מלאו לו שתים עשרה שנים."),
+               "answers": [1]}
+        for question, want in (("ילד דחף אותי", "depends"), ("ילד בן 14 דחף אותי", "does_not_apply")):
+            W._check_cached.clear()
+            with mock.patch.object(W.llm, "chat_json",
+                                   return_value=json.dumps({"sections": [check(1, "does_not_apply", facts="")]})), \
+                 mock.patch.object(W, "fetch_law_sections", return_value=[]):
+                _, got = W.check_sections(question, [sec], [T.AGE_QUESTION])
+            self.assertEqual(got[1]["status"], want)
+            self.assertEqual(got[1]["missing"], [T.AGE_MISSING] if want == "depends" else [])
 
     def test_reranker_view_fills_in_left_out_states(self):
         entry = {"id": 1, "status": "depends", "facts": "", "missing": ["האם הילד מתחת לגיל 12"]}
         self.assertEqual(P.read_section_check([entry], [{**src(1), "answers": [3]}])[1]["states"], [3])
-        self.assertEqual(P.read_section_check([entry], [src(1)])[1]["status"], "does_not_apply")
+        self.assertEqual(P.read_section_check([entry], [src(1)])[1]["states"], [])
 
     def test_missing_conditions_are_listed_once(self):
         got = P.add_missing("לא ידוע אם התקיפה עדיין נמשכה.", {
@@ -105,6 +125,84 @@ class SectionCheck(unittest.TestCase):
         self.assertEqual(P.uncovered_questions(questions, [], states, {1: "30 שקלים לשעה, תוך 14 ימים"}), [])
 
 
+DEFENCE = "לא יישא אדם באחריות פלילית למעשה שהיה דרוש באופן מיידי כדי להדוף תקיפה שלא כדין"
+
+
+class Defence(unittest.TestCase):
+    """The first live answer of this version decided that the father's force was unreasonable."""
+
+    def answer(self, short, position):
+        found = retrieval([src(1, text=DEFENCE), src(2, text="הדוחף אדם – הרי זו תקיפה"),
+                           src(3, text="הוראות סעיף 34י לא יחולו כאשר המעשה לא היה סביר")])
+        found["check"] = {n: {"status": s, "missing": [], "states": []} for n, s in
+                          ((1, "depends"), (2, "applies"), (3, "depends"))}
+        return app.finalize_answer({
+            "short_answer": short,
+            "law_explanation": "דחיפה היא תקיפה [2]. הגנה מותרת רק נגד תקיפה שקורית באותו רגע [1]; "
+                               "כאן הפעולה של האב לא נראית סבירה [3].",
+            "people": [{"who": "האב", "legal_position": position}]}, found)
+
+    def test_verdict_becomes_the_condition(self):
+        data, cited, *_ = self.answer("הדחיפה היא תקיפה, והאב פעל שלא בהגנה סבירה [2][1]", "הכוח אינו סביר ולכן הוא אחראי [2][1][3]")
+        self.assertEqual(data["short_answer"], f"דחיפה היא תקיפה [1]. {T.DEFENCE_SHORT} [2].")
+        self.assertEqual(data["people"][0]["legal_position"], T.DEFENCE_POSITION.format(cite="[2]"))
+        self.assertNotIn("לא נראית סבירה", data["law_explanation"])
+        self.assertEqual(len(cited), 2)
+
+    def test_condition_that_is_already_there_stays(self):
+        short = "הדחיפה היא תקיפה, ולאב היה מותר להתערב רק אם עצר תקיפה באותו רגע ובכוח סביר [2][1]"
+        position = "אם התקיפה נמשכה, מותר היה לו להגן [1]"
+        data, *_ = self.answer(short, position)
+        self.assertEqual(data["short_answer"], short.replace("[2][1]", "[1][2]"))
+        self.assertEqual(data["people"][0]["legal_position"], position.replace("[1]", "[2]"))
+
+    def test_long_or_muddled_condition_is_replaced(self):
+        data, *_ = self.answer("הדחיפה היא תקיפה, והאב אחראי אם לא היה צורך מיידי והכוח לא היה סביר [2][1]",
+                               "הוא אחראי אלא אם יוכיח שהגן [1]")
+        self.assertEqual(data["short_answer"], f"דחיפה היא תקיפה [1]. {T.DEFENCE_SHORT} [2].")
+        self.assertNotIn("יוכיח", data["people"][0]["legal_position"])
+
+    def test_condition_is_not_said_twice(self):
+        given = "הדחיפה היא תקיפה, והאב היה רשאי להתערב רק אם עצר תקיפה; הילדה לא עברה עבירה [2][1]"
+        self.assertEqual(self.answer(given, "מותר רק אם [1]")[0]["short_answer"], given.replace("[2][1]", "[1][2]"))
+        long = given.replace("הילדה", "הילדה " + "שם " * 40)
+        self.assertEqual(self.answer(long, "מותר רק אם [1]")[0]["short_answer"].count("רק אם"), 1)
+
+    def test_side_sections_with_open_conditions_are_left_out(self):
+        chosen = [{**src(1, text=DEFENCE), "answers": [1]}, {**src(2), "answers": [2]}, src(3), src(4)]
+        reply = {"sections": [check(1, "depends", missing=["האם היה סכנה"]), check(2, "depends", missing=["האם היה תקיפה"]),
+                              check(3, "depends", missing=["האם המעשה קל ערך"]), check(4, "applies")]}
+        W._check_cached.clear()
+        with mock.patch.object(W.llm, "chat_json", return_value=json.dumps(reply)):
+            _, got = W.check_sections("ש", chosen, ["א", "ב"])
+        self.assertEqual([got[n]["status"] for n in (1, 2, 3, 4)], ["depends", "depends", "applies", "does_not_apply"])
+        self.assertEqual((got[1]["missing"], got[2]["missing"]), (T.DEFENCE_MISSING, []))
+
+    def test_cut_off_answer_is_asked_again(self):
+        def reply(reason):
+            return mock.Mock(choices=[mock.Mock(finish_reason=reason, message=mock.Mock(content='{"short_answer": "כן"}'))])
+        app.ask_groq.clear()
+        with mock.patch("groq.Groq") as client, mock.patch.object(W.llm, "api_key", return_value="x"):
+            create = client.return_value.chat.completions.create
+            create.side_effect = [reply("length"), reply("stop")]
+            self.assertEqual(app.ask_groq("ש", False, "t", "", ""), '{"short_answer": "כן"}')
+        self.assertEqual([c.kwargs["reasoning_effort"] for c in create.call_args_list], ["medium", "low"])
+
+    def test_story_without_a_defender_is_left_alone(self):
+        data, *_ = self.answer("הדחיפה היא תקיפה [2].", "עשה תקיפה [2]")
+        self.assertEqual(data["short_answer"], "הדחיפה היא תקיפה [1].")
+
+    def test_open_conditions_are_named(self):
+        W._check_cached.clear()
+        with mock.patch.object(W.llm, "chat_json", return_value=json.dumps({"sections": [check(1, "applies")]})):
+            _, got = W.check_sections("ש", [src(1, text=DEFENCE)], [])
+        self.assertEqual(got[1]["missing"], T.DEFENCE_MISSING)
+
+    def test_age_is_listed_once(self):
+        got = P.add_missing("", {1: {"missing": [T.AGE_MISSING]}, 2: {"missing": ["האם הילד מתחת לשנים עשר"]}})
+        self.assertEqual(got, T.MISSING_LINE.format(q=T.AGE_MISSING))
+
+
 class Quantities(unittest.TestCase):
     def test_reading(self):
         self.assertEqual(P.quantities("ארבעה עשר ימים, 5% או 100 שקלים חדשים, שלושים ושש שעות, תוך שבועיים"),
@@ -116,6 +214,16 @@ class Quantities(unittest.TestCase):
             {"law_explanation": "אפשר לבטל תוך 14 ימים. יש אחריות של 12 חודשים. קניתי לפני 3 ימים.", "steps": []},
             {1: "כללי", 2: "ארבעה עשר ימים מיום קבלת הנכס"}, "קניתי לפני 3 ימים")
         self.assertEqual(out["law_explanation"], "אפשר לבטל תוך 14 ימים [2]. קניתי לפני 3 ימים.")
+
+
+    def test_same_number_in_two_sources(self):
+        texts = {1: "רשאי הצרכן לבטל את העסקה עד ארבעה עשר ימים מיום קבלת הנכס",
+                 2: "יחזיר העוסק לצרכן בתוך 14 ימים מיום קבלת ההודעה על הביטול את מחיר העסקה ששולם"}
+        out = P.require_quantity_sources(
+            {"steps": ["לבטל את העסקה תוך 14 ימים מקבלת הנכס", "לוודא שהעוסק יחזיר את המחיר בתוך 14 ימים מקבלת ההודעה"]},
+            texts, "")
+        self.assertIn("[1]", out["steps"][0])  # a close call: citing both is allowed
+        self.assertTrue(out["steps"][1].endswith("ההודעה [2]"))
 
 
 class Hebrew(unittest.TestCase):
@@ -150,7 +258,8 @@ class Hebrew(unittest.TestCase):
         self.assertEqual(P.own_words_text("האם הילד שלהם אחראי", q), "האם הילד שלהם אחראי")
 
     def test_citation_is_not_a_name(self):
-        for given, want in {"לפי [1], זו תקיפה [1].": "זו תקיפה [1].", "לפי [2], מותר להתגונן.": "לפי החוק [2], מותר להתגונן.",
+        for given, want in {"אפשר לבטל ולקבל החזר, לפי [1][2].": "אפשר לבטל ולקבל החזר [1][2].",
+                            "לפי [1], זו תקיפה [1].": "זו תקיפה [1].", "לפי [2], מותר להתגונן.": "לפי החוק [2], מותר להתגונן.",
                             "גם זו תקיפה לפי אותו סעיף [1].": "גם זו תקיפה לפי החוק [1]."}.items():
             self.assertEqual(P.fix_citation_wording(given), want)
 
@@ -163,6 +272,47 @@ class Hebrew(unittest.TestCase):
         self.assertEqual(data["steps"], ["לדבר עם ההורים"])
         self.assertEqual(data["people"][0]["legal_position"], "עלול לעמוד בפני הליך פלילי")
         self.assertNotRegex(str(data), "אין צורך|תביעה פלילית")
+
+
+class Anchors(unittest.TestCase):
+    """The sections that were lost in the last live checks, with the planner's usual phrases."""
+
+    def anchored(self, titles, subs, ranked=()):
+        listed = [src(i, num=num, title=title) for i, (num, title) in enumerate(titles, 1)]
+        chosen = [{**s, "answers": list(ranked[s["section_number"]])} for s in listed if s["section_number"] in ranked]
+        got = W.choose_sections(W.anchor_sections(chosen, listed, subs), len(subs))
+        return {s["section_number"]: s["answers"] for s in got}
+
+    def test_age_of_criminal_liability(self):
+        titles = [("34ו", "קטינות"), ("34י", "הגנה עצמית"), ("34יא", "צורך"), ("353", "סייג לאחריות פלילית"),
+                  ("378", "תקיפה – מהי"), ("368ב", "תקיפת קטין או חסר ישע")]
+        subs = ["מה נחשב תקיפה", "מתי מותר להגן על אדם אחר בכוח", "מאיזה גיל יש אחריות פלילית"]
+        self.assertEqual(self.anchored(titles, subs, {"378": [1]}), {"378": [1], "34י": [2], "34ו": [3]})
+
+    def test_youth_work_is_not_pushed_out(self):
+        titles = [("2", "גיל עבודה"), ("2א", "עבודה בחופשת לימודים"), ("16", "בדיקה רפואית עד גיל 21"),
+                  ("20", "יום עבודה ושבוע עבודה"), ("21", "שעות המנוחה השבועית"), ("22", "הפסקות"),
+                  ("24", "איסור עבודת לילה"), ("25", "היתר עבודת לילה"), ("40א", "תשלום שכר עבודה")]
+        subs = ["גיל עבודה מותר בחופשה", "שעות עבודה ביום ובשבוע", "עבודה בלילה", "הפסקות ומנוחה",
+                "תשלום שכר לנוער וגובה השכר"]
+        ranked = {"16": [1], "2": [1], "21": [4], "25": [3]}
+        self.assertLessEqual({"2א", "20", "22", "24", "40א"}, set(self.anchored(titles, subs, ranked)))
+
+    def test_online_purchase(self):
+        titles = [("14ג", "עסקת מכר מרחוק"), ("13ד", "ביטול עסקה מתמשכת"), ("14ה", "תוצאות ביטול עסקה"),
+                  ("11", "אי־התאמה"), ("14", "הודעה על אי־התאמה")]
+        subs = ["מתי מוצר נחשב לא תקין (אי־התאמה)", "ביטול העסקה ועד מתי", "מה המוכר צריך להחזיר"]
+        self.assertEqual(self.anchored(titles, subs), {"11": [1], "14ג": [2], "14ה": [3]})
+
+    def test_unrelated_question_gets_no_anchor(self):
+        self.assertEqual(self.anchored([("34ו", "קטינות"), ("22", "הפסקות")], ["החזרת פיקדון בסוף השכירות"]), {})
+
+    def test_age_question_is_added_only_when_open(self):
+        plan = {"sub_questions": list("אבגדה"), "people": [{"who": "ילד", "age_group": "minor"}]}
+        got = W.add_age_question(plan, ["חוק העונשין"], "ילד דחף אותי")["sub_questions"]
+        self.assertEqual(got, [*"אבגד", T.AGE_QUESTION])
+        self.assertIs(W.add_age_question(plan, ["חוק העונשין"], "ילד בן 14 דחף אותי"), plan)
+        self.assertIs(W.add_age_question(plan, ["חוק המכר"], "ילד דחף אותי"), plan)
 
 
 class Retrieval(unittest.TestCase):

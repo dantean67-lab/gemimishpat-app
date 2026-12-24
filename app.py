@@ -154,7 +154,7 @@ def render_emergency(flags: dict) -> None:
 ANSWER_PARAMS = {
     "temperature": 0.2,
     "reasoning_effort": "medium",  # "low" ignores exceptions and assumes facts
-    "max_completion_tokens": 2600,  # prompt + answer stay under ~6,000 tokens
+    "max_completion_tokens": 3000,  # prompt + answer stay under ~6,500 tokens
     "response_format": {"type": "json_object"},
 }
 
@@ -182,7 +182,8 @@ def ask_groq(
         {"role": "system", "content": T.SYSTEM_PROMPT},
         {"role": "user", "content": user_msg},
     ]
-    raw = retry_once(lambda: chat_json(MODEL, messages, ANSWER_PARAMS))
+    efforts = iter([ANSWER_PARAMS["reasoning_effort"], "low"])  # after a cut-off answer, think less
+    raw = retry_once(lambda: chat_json(MODEL, messages, {**ANSWER_PARAMS, "reasoning_effort": next(efforts)}))
     if english_words(raw):
         # The model occasionally drops an English word mid-sentence. Ask once more.
         retry = messages + [
@@ -726,6 +727,9 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
     has_minor = any(p.get("age_group") in ("minor", "unknown") for p in plan.get("people", []))
     data = sanitize_answer(data, has_minor, P.is_employment(plan, sources))
     data = P.fix_citation_wording(P.fix_number_gender(P.fix_under_12(P.remove_unfit(data, check))))
+    data = P.require_defence_condition(data, {
+        s["n"]: s["text"] for s in sources if check.get(s["n"], {}).get("status") == "depends"
+    })
     if question:
         for p in data["people"]:
             if isinstance(p, dict) and p.get("who"):

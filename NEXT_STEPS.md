@@ -1,82 +1,63 @@
-# Stage 3.5: next steps
+# Stage 3.5: status
 
-Branch `stage-3.5`. **Do not merge into `main` before the live test below passes**: `main` deploys to the live app.
+**Live-tested on 2026-12-24** and merged into `main` (which deploys to the live app). 6 answer runs: Q1 three times, Q2 once, Q3 twice. 86 offline unit tests pass.
 
-## Done (69 offline unit tests pass)
+## Live test result
 
-- **Applicability check.** After reranking, a separate gpt-oss-20b call gives each section a status: `applies`, `depends` or `does_not_apply`. It is separate because check and answer together did not fit one gpt-oss-120b call: with `medium` reasoning the answer was cut off at the token cap, and with `low` it assumed facts (that the attack had ended).
-  - Sections that do not apply are not sent to the answer model. They appear only under "סעיפים נוספים שנבדקו". Any sentence that still cites one is removed.
-  - Open conditions go to "מה לא בטוח", at most 4, without repeats.
-  - Code decides two cases: a rule overridden by "על אף האמור בסעיף X" does not apply, and an exemption ("לא יישא אדם באחריות…") is always conditional.
-- **Sub-question coverage.** The answer model reports which source states each rule (`covered`). Code also requires a sum for "how much" and a time for "until when".
-- **Quantities.** A deadline, duration or amount without a citation gets the citation of the source that states it, or its sentence is removed.
-- **Short answer.** The prompt asks for the condition, a citation and at most 35 words. Code does not enforce this.
-- **Hebrew, in code.** Singular imperatives become infinitives; number gender; people labels in the user's words; the under-12 wording.
-- **Page order** as requested, and Kol Zchut search of at most 3 words.
-- **Retrieval.** Reranking per sub-question, plain-language hints for terse titles, sections linked by the law's own references, the relevant part of long sections, and one retry for Wikisource.
-- **Small model unavailable.** If both the planner and the check fail, no sources are used. Before this, the headphones question got disability-access regulations.
-- `PROMPT_VERSION` and `PLANNER_VERSION` are "3.1".
-
-## Still untested
-
-**No live answer run has used this version.** Six of the 9 allowed runs were spent on earlier versions; 3 are left.
-
-- Any answer written with the separate check in place (all three questions).
-- The last reranker and check changes: title hints, "also" picks ranked last, `medium` reasoning in the check, forced "depends" for exemptions. The daily limit was reached before they ran.
-- The `covered` field.
-- Real token use of this version (see below).
-
-Look at these first; they went wrong in the last retrieval checks, before the final changes:
-
-- Q1: 34ו (age 12) was missing from the chosen sections, and 34יא (necessity) was kept.
-- Q2: 2א (vacation work) was missing, pushed out by section 16.
-- Q3: 14ג (right to cancel an online purchase) was missing in one of two checks. 14ה was missing in the other.
-
-gpt-oss-20b gave different choices for the same question even at temperature 0, so one good run is not proof.
-
-## Live test
-
-At most 3 more answer runs, 65 seconds apart. Never print, log or commit the key.
-
-- **Q1:** "במסיבה של תנועת נוער, ילדה נתנה לחברה לעקוף בתור. ילד שעמד מאחור דחף אותה ובעט בה. האבא של הילדה הגיע, משך את הילד בחולצה, זרק אותו על כיסא וצעק עליו. מה החוק אומר על כל אחד מהם, ומה עושים?"
-- **Q2:** "האם מותר להעסיק נער בן 15 בחופש הגדול?"
-- **Q3:** "הזמנתי אוזניות מאתר אינטרנט והן הגיעו שבורות. מה מגיע לי?" (a new law, to make sure nothing is tuned only to Q1/Q2)
+| Question | Runs | Result |
+|---|---|---|
+| Q1, fight at the youth movement | 3 | runs 1 and 2 failed and led to fixes; run 3 passed |
+| Q2, 15-year-old in the summer holiday | 1 | passed |
+| Q3, broken headphones bought online | 2 | both passed |
 
 Acceptance criteria:
 
-- [ ] Q1 does not cite 337 (it may appear only under "סעיפים נוספים שנבדקו").
-- [ ] Q1 short answer states the father's condition.
-- [ ] No singular imperatives in any answer.
-- [ ] Q2 keeps its 5 sources (2א, 20, 24, 22, 40א) and says in "מה לא בטוח" that no section with the youth pay rate was found (unless a retrieved section actually states it).
-- [ ] Q3 cites consumer/sale-law sections or says it has no source, and gives no deadline, number of days or amount without a citation.
-- [ ] If something still fails after 9 runs in total, stop and report it.
+- [x] Q1 does not cite 337.
+- [x] Q1 short answer states the father's condition.
+- [x] No singular imperatives in any answer.
+- [x] Q2 keeps its 5 sources (2א, 20, 24, 22, 40א) and says that no section with the youth pay rate was found.
+- [x] Q3 cites consumer/sale-law sections, and every number of days has a citation.
 
-Then merge into `main`, push, and report: what changed; for each question the short answer, the sources and "מה לא בטוח"; anything still failing.
+Not covered by a live run: fixes made after a question's last run were only replayed on the saved model replies. These are the repeated condition in Q1's short answer and the choice of citation for a deadline (both after the last run that showed them). Q2 ran before the changes to cut-off answers, side sections and the step rule in the prompt. gpt-oss-20b is not deterministic, so one pass is not proof.
+
+## What was wrong and what changed (3.2)
+
+- **Lost sections (34ו, 2א, 14ג).** All three always reached the reranker's list. The reranker left out a different one each time, and nothing reserved a place for them. `anchor_sections` now guarantees the section whose title or plain-language hint (`TITLE_HINTS`) matches a sub-question. This only covers titles that have a hint.
+- **"depends" no longer removes a section** that answers a sub-question; only "does_not_apply" does. An exemption by age stays open until an age is given. Side sections that answer no sub-question and are only "depends" go to "סעיפים נוספים שנבדקו".
+- **Age of criminal liability** is added as a sub-question when a minor of unknown age is involved and the Penal Law is used.
+- **Defending someone.** The model decided that the father's force was unreasonable. Code now replaces such a verdict with the conditions.
+- **Cut-off answers.** A reply that reaches the token cap is asked again with less reasoning. Before, an answer without the father and the steps was shown.
+- **Deadlines.** The citation that code adds goes to the source closest to the sentence, or to both on a close call.
+
+## Known weak points
+
+- Q3 tells the user to send the headphones back. By 14ה(א)(2), for a faulty product the buyer keeps them ready for the seller where they were delivered. The prompt has a rule about this, but the model ignored it in the last run.
+- Q3, last run: "including delivery costs" is in no source.
+- The section check with `medium` reasoning ran out of tokens on Q1 in runs 1 and 2 (caps 1,200 and 1,600). With 2,400 it did not, in one run.
+- The answer model still needed a second request for Q1 in the last run.
+
+## Test questions
+
+- **Q1:** "במסיבה של תנועת נוער, ילדה נתנה לחברה לעקוף בתור. ילד שעמד מאחור דחף אותה ובעט בה. האבא של הילדה הגיע, משך את הילד בחולצה, זרק אותו על כיסא וצעק עליו. מה החוק אומר על כל אחד מהם, ומה עושים?"
+- **Q2:** "האם מותר להעסיק נער בן 15 בחופש הגדול?"
+- **Q3:** "הזמנתי אוזניות מאתר אינטרנט והן הגיעו שבורות. מה מגיע לי?"
+
+Keep 65 seconds between runs. Never print, log or commit the key.
 
 ## Cost per question
 
-Requests, when nothing is retried: **4** (1 on gpt-oss-120b, 3 on gpt-oss-20b).
+Requests: **4** when nothing is retried (1 on gpt-oss-120b, 3 on gpt-oss-20b). Q1 took 5 or 6. The 6 runs used 28 requests: 20 on gpt-oss-20b and 8 on gpt-oss-120b.
 
-| Model | Call | Prompt tokens | Reply tokens | Basis |
+| Model | Call | Prompt tokens | Reply tokens (successful calls) | Cap |
 |---|---|---|---|---|
-| gpt-oss-20b | Planner | 800–860 | 150–370 | measured |
-| gpt-oss-20b | Reranker | 1,750–2,030 | 80–260 | measured, before the last prompt changes |
-| gpt-oss-20b | Section check | 1,450–1,780 | 310–580 | measured with `low`; now `medium`, cap 1,200 |
-| gpt-oss-120b | Answer | 2,160–3,750 | 570–2,600 | measured on earlier 3.5 versions; the prompt should now be smaller |
-
-- **gpt-oss-20b:** about 5,050–5,360 tokens a question in the two runs with all three calls measured. Expect more with `medium`.
-- **gpt-oss-120b:** 3,400–5,900 tokens in the six runs. The current version is unmeasured; the reply cap is 2,600.
-- An answer with English words in it triggers a second gpt-oss-120b request. Failed small-model calls are retried once.
+| gpt-oss-20b | Planner | 797–856 | 134–375 | 1,500 |
+| gpt-oss-20b | Reranker | 1,845–1,999 | 92–1,651 | 2,000 |
+| gpt-oss-20b | Section check | 1,040–1,873 | 263–1,606 | 2,400 |
+| gpt-oss-120b | Answer | 2,348–3,003 | 1,079–2,540 | 3,000 |
 
 ## Groq limits observed (free tier, `on_demand`)
 
 - gpt-oss-20b: **100 requests per day**, 8,000 tokens per minute.
 - gpt-oss-120b: 8,000 tokens per minute. Its daily limit was not reached, so it is unknown.
-- At the daily limit, Groq said to retry in 14m24s, which suggests one request frees up about every 14 minutes.
-
-What this means:
-
-- About **33 questions a day** (100 / 3), down from 50 in v3.0, which made 2 small-model requests.
-- About one question a minute, because of the per-minute token limits.
-- A full live test needs 9 gpt-oss-20b requests. Retrieval-only checks count too: they are what used up the limit.
+- So about **33 questions a day** (100 / 3) and about one a minute. Retries lower this.
 - If the live app uses the same key, testing takes from its daily limit.

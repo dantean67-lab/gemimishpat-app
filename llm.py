@@ -25,6 +25,11 @@ class GroqFailed(Exception):
     pass
 
 
+class CutOff(GroqFailed):
+    """The reply reached the token cap. JSON mode can still close it into valid JSON with
+    whole parts missing, so it must not be used."""
+
+
 class MissingKey(GroqFailed):
     pass
 
@@ -70,7 +75,11 @@ def chat_json(model: str, messages: list, params: dict) -> str:
     for _ in range(len(params) + 1):
         try:
             resp = client.chat.completions.create(model=model, messages=messages, **params)
+            if resp.choices[0].finish_reason == "length":
+                raise CutOff()
             return resp.choices[0].message.content or ""
+        except GroqFailed:
+            raise
         except groq_lib.RateLimitError as e:
             raise RateLimited(_retry_after(e)) from e
         except groq_lib.BadRequestError as e:

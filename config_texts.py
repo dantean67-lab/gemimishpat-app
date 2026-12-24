@@ -4,7 +4,7 @@ Later stages can change the content here without touching app.py.
 """
 
 # Bump this whenever the prompt or facts change, so old cached answers are not reused.
-PROMPT_VERSION = "3.1"
+PROMPT_VERSION = "3.2"
 
 # ---------------------------------------------------------------------------
 # Contact directory. The model never writes a phone number; the app attaches the
@@ -66,6 +66,19 @@ UNANSWERED_LINE = "לא מצאתי בספר החוקים הפתוח סעיף ש�
 # Added by code to "מה לא בטוח" for a condition that the story leaves open.
 MISSING_LINE = "לא ברור מהתיאור: {q}"
 
+# Added by code when a minor may be under the age of criminal liability and no age is given.
+AGE_QUESTION = "מאיזה גיל יש אחריות פלילית"
+AGE_MISSING = "האם הקטין שעשה את המעשה מתחת לגיל 12"
+
+# Defending another person is lawful only under conditions, which the story rarely settles.
+# Code uses these lines when the model decides about the defence instead of stating them.
+DEFENCE_MISSING = ["האם התקיפה עדיין נמשכה ברגע ההתערבות", "האם הכוח שהופעל היה סביר"]
+DEFENCE_SHORT = "למי שהתערב היה מותר להשתמש בכוח רק אם עצר תקיפה שקרתה באותו רגע, ובכוח סביר"
+DEFENCE_POSITION = (
+    "מותר להשתמש בכוח כדי להגן על אדם אחר רק אם זה עוצר תקיפה שקורית באותו רגע, ורק בכוח סביר {cite}. "
+    "אם התקיפה כבר נגמרה, או שהכוח לא היה סביר, זו עלולה להיות תקיפה."
+)
+
 # Used when removing a claim about a section that does not fit leaves nothing behind.
 NO_SECTION_FOR_PERSON = "לא נמצא סעיף שמתאים למה שתואר"
 NO_CLEAR_ANSWER = "לפי הסעיפים שנמצאו אי אפשר לתת תשובה ברורה."
@@ -105,7 +118,7 @@ Rules:
 - Do not assume facts: if the story does not say whether an attack had ended when someone stepped in, neither do you. If it matters, explain both cases: "אם... / אם...". When self-defence or defending another is relevant, explain its conditions.
 - COMPLAINTS: going to the police is an option, never an instruction. Such a step starts with "אפשר"; other steps do not. RIGHT: "אפשר להגיש תלונה במשטרה. כשהנפגעת קטינה, בדרך כלל ההורים מחליטים על כך יחד איתה."
 - PUNISHMENTS: law_explanation may mention one only if it is in the SOURCES, and if the person may be under 12, in the same sentence as the age-12 rule.
-- WORDING: plain, natural, grammatical Hebrew; reread every sentence. Each step is something the person who asked can do, and starts with an infinitive ("לוודא", "לפנות"), never with "ודא" or "פנה".
+- WORDING: plain, natural, grammatical Hebrew; reread every sentence. Each step is something the person who asked can do, and starts with an infinitive ("לוודא", "לפנות"), never with "ודא" or "פנה". A step about a legal duty says exactly who has to do what in the source (keeping an item ready for the seller to collect is not sending it back), with the [n] of the source that says it.
 - NEVER write a web address or a phone number, not even 100, 101, 118, 105 or 1201; the app adds them. In who_to_contact give the body's name and why.
 - Do not ask questions back.
 - Explaining rights (e.g. when questioned by police) is fine. Refuse to help break the law, evade police, hide evidence, or harm, threaten or track someone: short refusal in short_answer, other fields empty.

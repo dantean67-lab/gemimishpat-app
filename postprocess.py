@@ -131,8 +131,10 @@ def _items(value) -> list:
 def read_section_check(raw, sources: list) -> dict:
     """{source number: {"status", "missing": [...], "states": [sub-question numbers]}}.
 
-    A section that is said to fit, but matches no fact and answers none of the practical
-    questions, does not fit."""
+    Only "does_not_apply" removes a section: an unknown fact never does. A section said to
+    apply that matches no fact and answers no practical question is at most conditional. One
+    that the reranker chose for a practical question and that was rejected while open
+    conditions were listed is conditional too: the reason was an unknown fact."""
     valid = {s["n"]: s for s in sources}
     out = {}
     for item in raw if isinstance(raw, list) else []:
@@ -145,8 +147,11 @@ def read_section_check(raw, sources: list) -> dict:
         states = item.get("states")
         if not states and status == "depends":  # often left out; the reranker's view then counts
             states = valid[int(m[0])].get("answers")
-        if not _items(item.get("facts")) and not states:
-            status = "does_not_apply"
+        if status == "applies" and not _items(item.get("facts")) and not states:
+            status = "depends"
+        if status == "does_not_apply" and valid[int(m[0])].get("answers") and _items(item.get("missing")):
+            status = "depends"
+            states = states or valid[int(m[0])]["answers"]
         out[int(m[0])] = {
             "status": status,
             "missing": _items(item.get("missing")) if status == "depends" else [],
@@ -162,6 +167,60 @@ def remove_unfit(data: dict, check: dict) -> dict:
     if not unfit:
         return data
     return _edit_claims(data, lambda s: "" if unfit & {int(n) for n in CITE.findall(s)} else s)
+
+
+# ---------------------------------------------------------------------------
+# Defence: the answer may state its conditions, never decide that they were (not) met
+# ---------------------------------------------------------------------------
+_CONDITIONAL = re.compile(r"(?<![א-ת])ו?(?:אם|רק|כאשר|תלוי|תלויה|בתנאי|אלא|ייתכן|עלול|עלולה)(?![א-ת])")
+
+
+MAX_SHORT_WORDS = 40  # the prompt asks for 35
+
+
+def is_defence(text: str) -> bool:
+    return "להדוף תקיפה" in text
+
+
+def require_defence_condition(data: dict, open_texts: dict) -> dict:
+    """open_texts: {n: text} of the sources whose conditions are open. A sentence that cites
+    the defence, or the limit on it ("לא היה סביר"), without any condition is a verdict on
+    facts nobody told us. It is removed, and the short answer and the person's position get
+    the conditions instead."""
+    defence = next((n for n, text in open_texts.items() if is_defence(text)), None)
+    if defence is None:
+        return data
+    group = {defence} | {n for n, text in open_texts.items() if "לא היה סביר" in text}
+
+    def cites(text):
+        return bool(group & {int(n) for n in CITE.findall(text)})
+
+    def verdict(sentence):
+        # "unless he proves it" is wrong too: a defendant only has to raise a reasonable doubt
+        return cites(sentence) and (not _CONDITIONAL.search(sentence) or bool(re.search("יוכיח|להוכיח", sentence)))
+
+    out = dict(data)
+    out["law_explanation"] = _edit_sentences(data.get("law_explanation") or "", lambda s: "" if verdict(s) else s)
+    people, used = [], False
+    for p in data.get("people") or []:
+        position = p.get("legal_position") if isinstance(p, dict) else None
+        if isinstance(position, str) and cites(position):
+            used = True
+            if any(verdict(s) for s in split_sentences(position)):
+                rest = " ".join(s for s in split_sentences(position) if not verdict(s))
+                p = {**p, "legal_position": f"{rest} {T.DEFENCE_POSITION.format(cite=f'[{defence}]')}".strip()}
+        people.append(p)
+    out["people"] = people
+    short = as_text(data.get("short_answer"))
+    # Read as a whole: the citations at its end also cover the parts before a semicolon.
+    fine = cites(short) and re.search(r"(?<![א-ת])רק(?![א-ת])", short) and len(short.split()) <= MAX_SHORT_WORDS
+    if (used or cites(short)) and not fine:
+        kept = next((s for s in split_sentences(short) if CITE.search(s) and not cites(s) and ";" not in short), "")
+        if not kept:  # the rule that was cited without the defence, e.g. "הדחיפה היא תקיפה [1]"
+            kept = next((s for s in split_sentences(as_text(out["law_explanation"])) if CITE.search(s) and not cites(s)), "")
+        kept = re.sub(r"(?<=[א-ת\]])$", ".", kept.strip())
+        out["short_answer"] = f"{kept} {T.DEFENCE_SHORT} [{defence}].".strip()
+    return out
 
 
 _ASKS_AMOUNT = re.compile(r"גובה|סכום|כמה (?:כסף|צריך לשלם|מגיע)|שיעור")
@@ -259,17 +318,25 @@ def require_quantity_sources(data: dict, texts: dict, question: str) -> dict:
     """A sentence with a quantity and no citation gets the citation of the source that states
     it, or is removed. texts maps the numbers of the usable sources to what the model read."""
     stated = {n: quantities(text) for n, text in texts.items()}
+    source_words = {
+        n: set().union(*(_roots(w) for w in re.findall(r"[א-ת]{3,}", text))) for n, text in texts.items()
+    }
     own_numbers = {float(x) for x in re.findall(r"\d+", question)} | {v for v, _ in quantities(question)}
 
     def fix(sentence):
         found = {q for q in quantities(sentence) if q[0] not in own_numbers and q != (12.0, "שנה")}
         if not found or CITE.search(sentence):
             return sentence
-        for n, known in stated.items():
-            if found <= known:
-                m = re.search(r"[.!?;]*$", sentence)
-                return f"{sentence[:m.start()]} [{n}]{m[0]}"
-        return ""
+        # Two sources can state the same number (14 days to cancel, 14 days to refund): take the
+        # one that shares the most words with the sentence, or both when it is a close call.
+        words = set().union(*(_roots(w) for w in re.findall(r"[א-ת]{3,}", sentence)))
+        fits = [n for n, known in stated.items() if found <= known]
+        if not fits:
+            return ""
+        shared = {n: len(words & source_words[n]) for n in fits}
+        cite = "".join(f"[{n}]" for n in fits if shared[n] >= 0.75 * max(shared.values()))
+        m = re.search(r"[.!?;]*$", sentence)
+        return f"{sentence[:m.start()]} {cite}{m[0]}"
 
     return _edit_claims(data, fix)
 
@@ -345,6 +412,7 @@ def fix_number_gender(value):
 
 
 _LEADING_CITE = re.compile(r"^(?:לפי|על[- ]פי)\s+(\[\d+\])\s*,?\s*")
+_TRAILING_CITE = re.compile(r",?\s+(?:לפי|על[- ]פי)\s+((?:\[\d+\]\s*)+)([.!?;]?)$")
 _SAME_SECTION = re.compile(r"(לפי|על[- ]פי)\s+(?:אותו|אותה)\s+(?:סעיף|תקנה)")
 
 
@@ -353,6 +421,7 @@ def fix_citation_wording(value):
 
     def fix(sentence):
         sentence = _SAME_SECTION.sub(r"\1 החוק", sentence)
+        sentence = _TRAILING_CITE.sub(r" \1\2", sentence)
         m = _LEADING_CITE.match(sentence)
         if not m:
             return sentence
@@ -417,7 +486,7 @@ def own_words_text(text: str, question: str) -> str:
 # ---------------------------------------------------------------------------
 # Under 12 there is no criminal liability at all
 # ---------------------------------------------------------------------------
-_UNDER_12 = re.compile(r"(?:גיל|בן|בת)\s*-?(?:12|שתים[- ]עשרה|שתיים[- ]עשרה)(?!\d)|(?:12|שתים[- ]עשרה)\s+שנ")
+_UNDER_12 = re.compile(r"מתחת ל-?(?:12|שנים[- ]עשר|שתים[- ]עשרה)|(?:גיל|בן|בת)\s*-?(?:12|שתים[- ]עשרה|שתיים[- ]עשרה)(?!\d)|(?:12|שתים[- ]עשרה)\s+שנ")
 _NO_NEED = re.compile(r"(?:אין|לא)\s+(?:צורך|צריך)")
 _LAWSUIT = re.compile(r"תביעה\s+פלילית")
 
@@ -470,10 +539,15 @@ def add_missing(uncertainty, check: dict) -> str:
     lines = split_sentences(as_text(uncertainty))
     seen = [_content_words(line) for line in lines]
     added = []
+    age_said = any(_UNDER_12.search(line) for line in lines)
     for item in (m for c in check.values() for m in c["missing"]):
         words = _content_words(item)
         if len(item) > 110 or not words or len(added) >= MAX_MISSING:
             continue
+        if _UNDER_12.search(item):  # one line about the age is enough, in whatever words
+            if age_said:
+                continue
+            age_said = True
         if any(len(words & old) >= 0.6 * len(words) for old in seen):
             continue
         seen.append(words)

@@ -20,6 +20,7 @@ from urllib.parse import quote
 import requests
 import streamlit as st
 
+import config_texts as T
 import llm
 import postprocess as P
 
@@ -31,7 +32,7 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 PLANNER_MODEL = "openai/gpt-oss-20b"
-PLANNER_VERSION = "3.1"
+PLANNER_VERSION = "3.2"
 SPLIT_VERSION = "3.0"  # bump when split_sections changes, so cached laws are split again
 
 MAX_LAWS = 3
@@ -560,7 +561,7 @@ _ADMIN_TITLE = re.compile(
 
 
 # Titles of sections that never answer a person's question: a bare "ביטול" repeals an old law.
-_BOILERPLATE = re.compile(r"ביטול|תחילה|תחילת תוקף|תחולה|פרסום|הגדרות|פירושים|שמירת דינים|דין המדינה|ביצוע ותקנות")
+_BOILERPLATE = re.compile(r"ביטול|תחילה|תחילת תוקף|תחולה|פרסום|הגדרות|פירוש|פירושים|שמירת דינים|דין המדינה|ביצוע ותקנות")
 
 
 def expand_candidates(candidates: list, about: str = "", laws: tuple = ()) -> list:
@@ -659,12 +660,53 @@ TITLE_HINTS = {
     "עבודה בחופשת לימודים": "גיל עבודה בחופש",
     "עסקת מכר מרחוק": "קנייה באינטרנט או בטלפון: זכות ביטול ועד מתי",
     "תוצאות ביטול עסקה": "מה המוכר מחזיר, גם בשל פגם",
-    "אי־התאמה": "מוצר פגום או שונה מהמוזמן",
+    "אי־התאמה": "מוצר לא תקין, פגום או שונה מהמוזמן",
     "הודעה על אי־התאמה": "להודיע למוכר על הפגם",
     "ניכוי מהמחיר": "הפחתת מחיר בשל פגם",
     "זוטי דברים": "מעשה קל ערך",
     "הגנה עצמית": "גם הגנה על אדם אחר",
+    "צורך": "סכנה שאינה תקיפה",
+    "תקיפה – מהי": "מה נחשב תקיפה",
+    "הפסקות": "הפסקות ומנוחה ביום העבודה",
+    "איסור עבודת לילה": "עבודה בלילה",
+    "תשלום שכר עבודה": "שכר לנוער שעבד",
 }
+
+_QUESTION_WORDS = _STOPWORDS | set("מתי מותר עד גם מאיזה איזה צריך נחשב מגיע".split())
+MIN_ANCHOR_MATCH = 0.6
+
+
+def anchor_sections(ranked: list, listed: list, sub_questions: list) -> list:
+    """Make sure that the section whose plain-language title answers a sub-question is
+    among the choices. The reranker leaves out a different one on each run, even at
+    temperature 0. Only titles in TITLE_HINTS count: their words are chosen to match the
+    questions. Whether such a section fits the facts is still decided by the check."""
+    ranked = [{**s, "answers": list(s.get("answers", []))} for s in ranked]
+    hinted = [
+        (s, _token_variants(f"{s['section_title']} {TITLE_HINTS[s['section_title']]}"))
+        for s in listed if s["section_title"] in TITLE_HINTS
+    ]
+    first = []
+    for i, question in enumerate(sub_questions, 1):
+        words = [_token_variants(w) for w in re.findall(r"[א-ת]{2,}", _norm(question))
+                 if w.translate(_FINALS) not in {x.translate(_FINALS) for x in _QUESTION_WORDS}]
+        if not words or not hinted:
+            continue
+        scores = [sum(bool(w & title) for w in words) / len(words) for _, title in hinted]
+        best = max(scores)
+        if best < MIN_ANCHOR_MATCH or scores.count(best) > 1:
+            continue
+        sec = hinted[scores.index(best)][0]
+        known = next((s for s in first + ranked if _key(s) == _key(sec)), None)
+        if known is None:
+            known = {**sec, "answers": []}
+        else:
+            ranked = [s for s in ranked if s is not known]
+        if i not in known["answers"]:
+            known["answers"].append(i)
+        if known not in first:
+            first.append(known)
+    return first + ranked
 
 
 def _candidate_line(letter: str, sec: dict) -> str:
@@ -808,9 +850,8 @@ def rerank_candidates(question: str, candidates: list, sub_questions: list) -> t
     except Exception as e:
         LAST_RERANK_ERROR = f"{type(e).__name__}: {e}"
         return choose_sections(sorted(candidates, key=lambda c: c["_score"], reverse=True), 0), []
-    chosen = choose_sections(
-        [{**listed[i], "answers": answers} for i, answers in ranking], len(sub_questions)
-    )
+    ranked = [{**listed[i], "answers": answers} for i, answers in ranking]
+    chosen = choose_sections(anchor_sections(ranked, list(listed.values()), sub_questions), len(sub_questions))
     covered = {a for sec in chosen for a in sec["answers"]}
     return chosen, [q for i, q in enumerate(sub_questions, 1) if i not in covered]
 
@@ -851,8 +892,8 @@ CHECK_CHARS = 3000
 CHECK_PROMPT = """For each numbered section of Israeli law, decide whether it fits the facts the user wrote. Compare the section's OWN conditions with those facts.
 status:
 - "applies": the facts meet its conditions, or it is a general limit, ban or duty that governs the very thing the user asks about (daily hours, night work, breaks, a time limit to cancel). The user needs to know it even if the story says nothing about it.
-- "depends": the facts meet some conditions and others are open. Also a definition, defence, age rule or protection that becomes relevant only if some open fact is true (was the force needed at that moment, is the child under 12, did the employer or seller break a duty).
-- "does_not_apply": a main condition is contradicted, or nothing in the story suggests it; or it is about another kind of person, place, deal or harm (defending a home, drunkenness, a purchase of tourism) that the story does not mention. A duty of a parent whose breach endangered a dependent's life or health does not fit just because a parent appears in the story. A section that requires an injury does not fit if no injury is described.
+- "depends": the facts meet some conditions and others are open: the story does not say. An unknown fact (an age, a date, whether the danger was still there) is ALWAYS "depends", never "does_not_apply". Also a definition, defence, age rule or protection that becomes relevant only if some open fact is true (was the force needed at that moment, is the child under 12, did the employer or seller break a duty).
+- "does_not_apply": the story contradicts a main condition; or the section is about an act that nobody in the story did; or it is about another kind of person, place, deal or harm (defending a home, drunkenness, a purchase of tourism) that the story does not mention. A duty of a parent whose breach endangered a dependent's life or health does not fit just because a parent appears in the story. A section that requires an injury does not fit if no injury is described.
 facts: at most 8 Hebrew words from the user's story that meet its conditions, "" if none.
 missing: only for "depends": 1 or 2 open conditions, each a short Hebrew phrase starting with "האם".
 states: numbers of the sub_questions (not of the sections) whose rule the section's text really gives. One that only mentions the topic, or only says that a right is not cancelled, does not give the rule.
@@ -870,7 +911,7 @@ def _check_cached(message: str, version: str) -> list:
             {
                 "temperature": 0,
                 "reasoning_effort": next(efforts),
-                "max_completion_tokens": 1200,
+                "max_completion_tokens": 2400,  # careful thinking about 6 sections took over 1,600
                 "response_format": {"type": "json_object"},
             },
         )
@@ -910,6 +951,20 @@ def check_sections(question: str, chosen: list, sub_questions: list, about: str 
         # An exemption ("לא יישא אדם באחריות…") always hangs on its own conditions.
         if check[s["n"]]["status"] == "applies" and re.match(r"(?:\(א\) )?לא יישא אדם באחריות", s["text"]):
             check[s["n"]]["status"] = "depends"
+        # An exemption by age, in a story about a minor whose age is not given, is always open.
+        if not ages and s.get("answers") and re.match(r"(?:\(א\) )?לא יישא אדם באחריות[^.]*מלאו", s["text"]):
+            check[s["n"]] = {"status": "depends", "missing": [T.AGE_MISSING], "states": list(s["answers"])}
+    central = {s["n"] for s in brief if s.get("answers")}
+    if any(check[s["n"]]["status"] == "depends" and P.is_defence(s["text"]) for s in brief):
+        for s in brief:  # the defence has two open conditions; other sections need not ask about them again
+            entry = check[s["n"]]
+            entry["missing"] = list(T.DEFENCE_MISSING) if P.is_defence(s["text"]) and entry["status"] == "depends" else [
+                m for m in entry["missing"] if not re.search("הגנה|תקיפה|סביר", m)]
+    # A section that answers a practical question stays while its conditions are open. One that
+    # was only added for company does not: it fills the answer with side issues.
+    for s in brief:
+        if central and s["n"] not in central and check[s["n"]]["status"] == "depends":
+            check[s["n"]] = {"status": "does_not_apply", "missing": [], "states": []}
     # The law itself says which rule gives way: "על אף האמור בסעיף 2".
     for special, general in find_overrides(brief):
         if check[special]["status"] != "does_not_apply":
@@ -934,7 +989,8 @@ def format_open_conditions(check: dict) -> str:
     ]
     if not lines:
         return ""
-    return "OPEN CONDITIONS (the story does not say; the source helps only if they hold):\n" + "\n".join(lines)
+    return ("OPEN CONDITIONS (the story does not say; the source helps only if they hold. Never decide that they "
+            "hold or do not hold, not in short_answer and not in people: write \"רק אם...\"):\n") + "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -961,6 +1017,19 @@ def find_laws(law_titles: list, keywords: list) -> list:
     return laws[:MAX_LAWS]
 
 
+def add_age_question(plan: dict, laws: list, question: str) -> dict:
+    """A possible offence by a minor whose age is not given always raises the age of
+    criminal liability, also when the planner did not think of it."""
+    subs = plan["sub_questions"]
+    if (
+        "חוק העונשין" not in laws or mentioned_ages(question)
+        or not any(p["age_group"] == "minor" for p in plan["people"])
+        or any("גיל" in s for s in subs)
+    ):
+        return plan
+    return {**plan, "sub_questions": [*subs[:MAX_SUB_QUESTIONS - 1], T.AGE_QUESTION]}
+
+
 LAST_RETRIEVE_ERROR = None  # set when the search failed, so a test run can see why
 
 
@@ -975,6 +1044,7 @@ def retrieve(question: str) -> dict:
         laws = find_laws(plan["law_titles"], plan["keywords"])
         if not laws:
             return {"status": "none", "sources": [], "plan": plan, "laws": [], "unanswered": plan["sub_questions"]}
+        plan = add_age_question(plan, laws, question)
         chosen, unanswered = select_sections(question, laws, plan["keywords"], plan["sub_questions"])
         about = " ".join([question, *plan["keywords"], *plan["sub_questions"]])
         sources, check = check_sections(question, chosen, plan["sub_questions"], about)
