@@ -1,6 +1,6 @@
 # Stage 3.6 (branch `stage-3.6`): live-tested, NOT passed, not merged
 
-Live-tested on 2026-12-24 with all 6 allowed answer runs. **Do not merge into `main`** until Q1 and Q2 pass a live run on the current code. 131 offline unit tests pass, none of them uses the network.
+Live-tested on 2026-12-24: 6 answer runs, then 3 more on the finished code. **Do not merge into `main`**: Q2 failed again. 131 offline unit tests pass, none of them uses the network.
 
 | Run | Question | Result |
 |---|---|---|
@@ -11,9 +11,19 @@ Live-tested on 2026-12-24 with all 6 allowed answer runs. **Do not merge into `m
 | 5 | Q1 | failed: the boy's legal position was removed; "reasonable force" was cut from two sentences; "ההדחה" for "הדחיפה" |
 | 6 | Q3 | passed; it named a body that does not exist ("הוועדה להגנת הצרכן"), which code now corrects |
 
-Every failure led to a fix. Runs 3 and 4 came from the new fields in the planner prompt, so that prompt is again exactly the one of stage 3.5, and a separate small request (`STORY_PROMPT`) returns who did what to whom and the key unknowns.
+The 3 extra runs, all on commit `73e0eda`:
 
-What the fixes have been checked with:
+| Run | Question | Result |
+|---|---|---|
+| 7 | Q1 | met the criteria. The faithfulness check did not run (a bug in the test script, not in the app); run afterwards on the saved answer, it found all 11 sentences supported |
+| 8 | Q2 | **failed**: the section check judged 2א (work in the school holiday) "does_not_apply", so the answer said that employing a 15-year-old is forbidden except in special cases. Sources: only 2 and 40א |
+| 9 | Q3 | met the criteria, with the check and the authority's link. Two flaws, see below |
+
+The check, run afterwards on the saved Q2 answer, left the wrong short answer in place: section 2 does say it. It cannot notice that a section is missing.
+
+Runs 1 to 6: every failure led to a fix. Runs 3 and 4 came from the new fields in the planner prompt, so that prompt is again exactly the one of stage 3.5, and a separate small request (`STORY_PROMPT`) returns who did what to whom and the key unknowns.
+
+What the fixes had been checked with before runs 7 to 9:
 
 - Q1 (runs 2 and 5): only by replaying the saved replies through the current code and the real verifier. Both replays met the criteria.
 - Q2: only a retrieval run, without an answer. All 5 sources came back (24 as "depends").
@@ -21,9 +31,12 @@ What the fixes have been checked with:
 
 ## To do next
 
-- [ ] One live run of Q1 and one of Q2, 65 seconds apart. If both pass, merge and push.
-- [ ] Q1: the girl is described as the one harmed and without liability for letting her friend cut in; the boy in the order of events and then his legal position; 34יז is not a reason for liability; "no other way" only with 34יא; the father's condition in the short answer; 337 not cited.
-- [ ] Q2: sources 2א, 20, 22, 24, 40א; it says that no section with the youth pay rate was found.
+- [ ] **Q2: the section check is unstable.** Run 3 rejected 20 and 24, run 8 rejected 2א, and a retrieval-only run in between accepted all five. A section that a sub-question depends on needs protection from a single wrong "does_not_apply". This changes the applicability check, which stage 3.6 was told not to touch.
+- [ ] Q3: after the check removed a sentence from "מה לא בטוח", its lines were joined into one and a fragment stayed ("אם לא, ייתכן שהזכות לביטול פגה").
+- [ ] Q3: a correction by the check added "ולמסור עותק מהודעת ביטול החיוב". 14ה should be read to see if that applies to this purchase.
+- [ ] `uncite_advice` misses "עורך דין": its pattern has כ and not ך, so such a step can keep a citation.
+- [ ] Q1: the model wrote "ההדיפה" for "הדחיפה"; only "ההדחה" is corrected.
+- [ ] Then live runs of Q1, Q2 and Q3, 65 seconds apart. Q2 must have sources 2א, 20, 22, 24, 40א and say that no section with the youth pay rate was found.
 
 ## Faithfulness check (`faithfulness.py`)
 
@@ -46,7 +59,7 @@ What the fixes have been checked with:
 | gpt-oss-120b | Answer | 2,296-3,131 | 1,165-2,745 |
 | Qwen | Faithfulness check | 1,127-3,317 | 201-409 |
 
-gpt-oss-20b is still the bottleneck: about **33 questions a day** (100 / 3). Qwen allows about 50 (100 / 2). The daily limit of gpt-oss-120b is unknown.
+gpt-oss-20b is still the bottleneck: about **33 questions a day** (100 / 3). Qwen allows about 50 (100 / 2). gpt-oss-120b also has a limit of 100 requests per day. By the response headers, a used request comes back about every 14 minutes, not all at midnight.
 
 ---
 
