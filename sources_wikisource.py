@@ -503,6 +503,9 @@ def _blocks(text: str) -> list:
     return out
 
 
+MAX_RULE_CHARS = 200
+
+
 def focus_text(text: str, limit: int, about: str) -> str:
     """Shorten a long section to the sub-sections closest to the question. Cutting off the
     tail would often lose the rule itself: a right to cancel can be sub-section (ג)."""
@@ -518,7 +521,10 @@ def focus_text(text: str, limit: int, about: str) -> str:
         return (hits + 4 * grants) / (1 + len(block) / 1500)
 
     kept, room = {}, limit
-    for i in sorted(range(len(blocks)), key=score, reverse=True):
+    if len(blocks[0]) <= min(MAX_RULE_CHARS, limit // 2):  # a short (א) is the rule that the rest build on
+        kept[0] = blocks[0]
+        room -= len(blocks[0]) + 3
+    for i in sorted(set(range(len(blocks))) - set(kept), key=score, reverse=True):
         if room < 120:
             break
         kept[i] = _trim(blocks[i], room)
@@ -988,7 +994,7 @@ def check_sections(question: str, chosen: list, sub_questions: list, about: str 
     try:
         raw = _check_cached(f"question: {question}\n\nsub_questions:\n{subs}\n\nsections:\n{texts}", PLANNER_VERSION)
         check = P.read_section_check(
-            raw, [{**s, "ages_covered": ages if covers_age(s, ages) else []} for s in brief], question)
+            raw, [{**s, "ages_covered": ages if covers_age(full, ages) else []} for s, full in zip(brief, chosen)], question)
         if not check:
             raise ValueError("the section check has no usable entry")
     except Exception as e:

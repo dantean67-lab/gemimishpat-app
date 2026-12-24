@@ -370,6 +370,16 @@ class RejectionNeedsAQuote(unittest.TestCase):
             for quote, want in (("בן 15", "does_not_apply"), ("„בן  15.”", "does_not_apply"), ("", "depends"), ("בן 1", "depends"), ("גיל 15", "depends")):
                 self.assertEqual(self.statuses({"2א": S2A, "30": text}, {"30": quote})["30"], want, (text, quote))
 
+    def test_run_10_shortening_keeps_the_rule(self):
+        """The check saw only the lines about ages 16+, and rejected 24 with the quote "נער בן 15"."""
+        text = ("(א) נער לא יועסק ולא ירכול בלילה.\n(ב) בסעיף זה, ”לילה“, לגבי ילד וצעיר שחוק לימוד חובה חל עליהם – פרק זמן של 12 שעות " + "ועוד " * 60
+                + "\n(ד)(1) על אף האמור בסעיף קטן (א), מעסיק רשאי להעסיק צעיר בתקופת חופשת לימודים רשמית עד השעה 01:00 " + "העסקה בחופשה " * 60)
+        about = "עבודה בלילה העסקת צעיר מעסיק חופשת לימודים שעות"
+        self.assertTrue(W.focus_text(text, 500, about).startswith("(א) נער לא יועסק ולא ירכול בלילה."))
+        self.assertLessEqual(len(W.focus_text(text, 500, about)), 510)
+        with mock.patch.object(W, "focus_text", return_value="(ד)(1) מעסיק רשאי להעסיק צעיר"):  # whatever is cut, the whole section counts
+            self.assertEqual(self.statuses({"2א": S2A, "24": text}, {"24": "נער בן 15"})["24"], "depends")
+
     def test_whole_question_is_not_a_fact(self):
         self.assertEqual(self.statuses({"2א": S2A, "30": "מלאו לו 16 שנה"}, {"30": Q2})["30"], "depends")
 
