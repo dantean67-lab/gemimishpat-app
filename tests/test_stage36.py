@@ -398,7 +398,7 @@ class RejectionNeedsAQuote(unittest.TestCase):
         ranking = [("A380", [1]), ("A378", [1]), ("A9", [2]), ("A8", [2])]
         with mock.patch.object(W, "rerank_message", return_value=("", listed)), mock.patch.object(W, "_rerank_cached", return_value=ranking):
             chosen, _ = W.rerank_candidates("ש", list(listed.values()), ["מה נחשב תקיפה", "שאלה אחרת"])
-        self.assertEqual({s["section_number"]: s.get("anchor") for s in chosen}, {"378": [1], "380": [], "9": [2], "8": []})
+        self.assertEqual({s["section_number"]: s.get("anchor") for s in chosen}, {"378": [1], "380": [], "9": [], "8": []})  # only TITLE_HINTS make a main one
 
     def test_at_most_six_sections_and_the_main_ones_first(self):
         chosen = [{**src(i), "answers": [1] if i in (3, 8) else [], "anchor": [1] if i == 8 else []} for i in range(1, 9)]

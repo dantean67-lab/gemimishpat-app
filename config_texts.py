@@ -57,10 +57,6 @@ LABOUR_OLD_NAMES = [
 
 # What to write instead of a phone number for a body that is not in the directory.
 CONTACT_HOW_FALLBACK = "דרך האתר הרשמי של הגוף"
-# A profession is not one body with an official site, so it gets only its purpose line.
-PROFESSIONS = ["עורך דין", "עורכת דין", "עורכי דין", 'עו"ד', "עו״ד", "רופא", "רופאה", "פסיכולוג", "פסיכולוגית",
-               "פסיכיאטר", "פסיכיאטרית", "יועץ", "יועצת", "מטפל", "מטפלת", "מגשר", "מגשרת", "רואה חשבון",
-               "מורה", "מחנך", "מחנכת", "מדריך", "מדריכה", "הורה", "הורים", "ההורים"]
 CONTACT_LINK_TEXT = "לאתר הרשמי"
 
 # Kol Zchut is only linked to. The app never sends it a request.

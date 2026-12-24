@@ -227,5 +227,81 @@ class Page(unittest.TestCase):
         self.assertIn("gm-uncertain", card)
 
 
+NUISANCE, SCHOOL, CONSUMER, SALE, PENAL = "חוק למניעת מפגעים", "חוק זכויות התלמיד", "חוק הגנת הצרכן", "חוק המכר", "חוק העונשין"
+NEIGHBOURS = "השכנים עושים רעש חזק כל לילה ואני לא מצליח לישון. מה אפשר לעשות?"
+
+
+class LawHints(unittest.TestCase):
+    def test_topics(self):
+        for question, want in {
+            NEIGHBOURS: [NUISANCE], "יש ריח רע מהמפעל ליד הבית": [NUISANCE], "השכן מעשן ונכנס לי עשן לחדר": [NUISANCE],
+            "המורה צעק עליי והעליב אותי מול כל הכיתה. מותר לו?": [SCHOOL], "השעו אותי מבית הספר ליומיים": [SCHOOL],
+            Q3: [CONSUMER, SALE], "איך מבטלים עסקה ומקבלים החזר כספי?": [CONSUMER, SALE],
+            Q2: [YOUTH], "אני בן 15 ורוצה לעבוד בחופש הגדול. מותר לי? כמה שעות?": [YOUTH],
+            "ילד דחף אותי ובעט בי": [PENAL], "תלמיד הרביץ לי בכיתה": [SCHOOL, PENAL],
+        }.items():
+            self.assertEqual(W.hinted_laws(question), want, question)
+
+    def test_no_topic(self):
+        for question in ("בעל הדירה לא מחזיר לי את הפיקדון", "פרסמו עליי תמונה באינטרנט", "אני בן 40 והמעסיק לא שילם לי שכר",
+                         "לא הלכתי, שכן ירד גשם", "הוזמנתי לחקירה במשטרה", "ההתנהגות שלו לא מכובדת", ""):
+            self.assertEqual(W.hinted_laws(question), [], question)
+
+    def laws(self, named, hinted, found=()):
+        with mock.patch.object(W, "verify_titles", side_effect=list), mock.patch.object(W, "search_laws", return_value=list(found)) as search:
+            return W.find_laws(named, ["מילה"], hinted), search.called
+
+    def test_added_and_never_replacing(self):
+        self.assertEqual(self.laws(["א", "ב"], [NUISANCE]), (["א", "ב", NUISANCE], False))
+        self.assertEqual(self.laws(["א", "ב", "ג"], [CONSUMER, SALE]), (["א", "ב", "ג", CONSUMER, SALE], False))
+        self.assertEqual(self.laws([SALE, "ב"], [CONSUMER, SALE]), ([SALE, "ב", CONSUMER], False))
+        self.assertEqual(self.laws([], [NUISANCE], ["חוק ג"]), ([NUISANCE, "חוק ג"], True))
+
+    def test_retrieve_passes_the_hints(self):
+        with mock.patch.object(W, "plan_query", return_value={"law_titles": ["חוק א"], "keywords": [], "sub_questions": [], "people": []}), \
+             mock.patch.object(W, "find_laws", return_value=[]) as find:
+            W.retrieve(NEIGHBOURS)
+        self.assertEqual(find.call_args.args, (["חוק א"], [], [NUISANCE]))
+
+
+class NeighboursCase(unittest.TestCase):
+    """Live: two rental-law sections were judged "does_not_apply", but the reranker's first
+    choice counted as a main section, and that turned the verdict into "depends"."""
+
+    SUBS = ["מה נחשב הפרת שקט", "מתי ניתן להגיש תלונה", "איזה צעדים ניתן לנקוט לפני פנייה למשטרה", "האם ניתן לקבל פיצוי"]
+
+    def run_case(self, sections, ranking, verdicts):
+        listed = {f"A{s['section_number']}": s for s in sections}
+        with mock.patch.object(W, "rerank_message", return_value=("", listed)), mock.patch.object(W, "_rerank_cached", return_value=ranking):
+            chosen, _ = W.rerank_candidates(NEIGHBOURS, sections, self.SUBS)
+        reply = {"sections": [{"id": i, "status": verdicts[s["section_number"]], "facts": "רעש" if verdicts[s["section_number"]] == "applies" else "",
+                               "contradicts": "", "missing": [], "states": [1]} for i, s in enumerate(chosen, 1)]}
+        W._check_cached.clear()
+        with mock.patch.object(W.llm, "chat_json", return_value=json.dumps(reply)), mock.patch.object(W, "fetch_law_sections", return_value=[]):
+            sources, check = W.check_sections(NEIGHBOURS, chosen, self.SUBS)
+        self.assertIsNone(W.LAST_CHECK_ERROR)
+        return [s["section_number"] for s in W.fitting_sources({"sources": sources, "check": check})]
+
+    RENTAL = [src(1, law="חוק השכירות והשאילה", num="11", title="שימוש ללא הפרעה", text="המשכיר חייב לאפשר לשוכר להשתמש במושכר ללא הפרעה מצדו."),
+              src(2, law="חוק השכירות והשאילה", num="23", title="תרופות כלליות בשל הפרת חוזה", text="התרופות לפי פרק זה באות להוסיף על הוראות חוק החוזים.")]
+
+    def test_rental_sections_are_rejected(self):
+        got = self.run_case(self.RENTAL, [("A11", [1, 2, 3]), ("A23", [4])], {"11": "does_not_apply", "23": "does_not_apply"})
+        self.assertEqual(got, [])
+
+    def test_the_noise_section_stays(self):
+        noise = src(3, law=NUISANCE, num="2", title="מניעת רעש", text="לא יגרום אדם לרעש חזק או בלתי סביר, אם הוא מפריע לאדם המצוי בקרבת מקום.")
+        got = self.run_case([*self.RENTAL, noise], [("A11", [1, 2]), ("A2", [1]), ("A23", [4])],
+                            {"11": "does_not_apply", "23": "does_not_apply", "2": "applies"})
+        self.assertEqual(got, ["2"])
+
+
+class UnknownContacts(unittest.TestCase):
+    def test_only_the_purpose(self):
+        got = app.fix_contacts([{"name": n, "how": how, "why": "להפסקת הרעש"} for n, how in
+                                (("בעל הבית", "דרך האתר הרשמי של הגוף"), ("השכן", ""), ("עירייה", "03-1234567"), ("ועד הבית", "במכתב"))])
+        self.assertEqual([(c["how"], c["why"], "link" in c) for c in got], [("", "להפסקת הרעש", False)] * 4)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -931,11 +931,6 @@ def singular_address(value) -> list:
     return [t for t in _strings(value) if plural_address(t) != t]
 
 
-def is_profession(name: str) -> bool:
-    """"עורך דין", "רופא משפחה"; not "לשכת עורכי הדין", which is a body."""
-    return any(re.match(rf"\s*ה?{re.escape(p)}(?![א-ת])", str(name)) for p in T.PROFESSIONS)
-
-
 # ---------------------------------------------------------------------------
 # Whoever was harmed is described first as the one harmed
 # ---------------------------------------------------------------------------

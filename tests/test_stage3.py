@@ -123,7 +123,7 @@ class Contacts(unittest.TestCase):
 
     def test_not_employment_leaves_names(self):
         c = app.fix_contacts([{"name": "משרד העבודה והרווחה"}])[0]
-        self.assertEqual((c["name"], c["how"]), ("משרד העבודה והרווחה", T.CONTACT_HOW_FALLBACK))
+        self.assertEqual((c["name"], c["how"]), ("משרד העבודה והרווחה", ""))
         self.assertNotIn("link", c)
 
     def test_text_keeps_prefix_and_minister(self):
@@ -136,12 +136,12 @@ class Contacts(unittest.TestCase):
     def test_phones_come_only_from_the_directory(self):
         got = app.fix_contacts([{"name": "משטרה", "how": "03-1234567"}, {"name": "עירייה", "how": "*1234"},
                                 {"name": "משרד הרווחה"}])
-        self.assertEqual([c["how"] for c in got], ["בטלפון 100", T.CONTACT_HOW_FALLBACK, "בטלפון 118"])
+        self.assertEqual([c["how"] for c in got], ["בטלפון 100", "", "בטלפון 118"])
 
     def test_model_urls_removed(self):
         data = app.sanitize_answer({"who_to_contact": [{"name": "עירייה", "how": "www.fake.gov.il/x"}],
                                     "steps": ["להיכנס לאתר https://fake.example/a"]})
-        self.assertEqual(data["who_to_contact"][0]["how"], T.CONTACT_HOW_FALLBACK)
+        self.assertEqual(data["who_to_contact"][0]["how"], "")
         self.assertNotIn("fake", json.dumps(data))
 
 

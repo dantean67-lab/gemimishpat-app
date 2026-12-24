@@ -25,13 +25,28 @@ What changed:
 - "המשרד להגנת הצרכן" is corrected; the plural fixer knows כש, לכש and more verbs.
 - Page: example buttons, `st.status` steps, amber card, citations set apart from the word.
 
-To do next for stage 4:
+## Second evening round (no live requests)
 
-- [ ] שכנים: the planner names the privacy and rental laws. The right one, חוק למניעת מפגעים (section 2, מניעת רעש), is on Wikisource and loads. Needs a change to retrieval, which was out of scope.
-- [ ] The section check called both rental sections "does_not_apply", but the rule from stage 3.6 (a main section is rejected only with a quote from the question) turned that into "depends". That rule protects sections 20 and 24, and here it let a wrong law through.
-- [ ] A school example that passes.
-- [ ] Live run of עבודה on the hours fix. Live run of קנייה (no answer run in stage 4).
-- [ ] A private person ("בעל הבית") gets the line "דרך האתר הרשמי של הגוף".
+195 offline tests pass. Nothing below has been run live.
+
+- **`LAW_HINTS`**: everyday topics in the question add laws to the planner's (at most 3 of its own, all kept). All six titles were checked on Wikisource.
+- **Anchor protection** comes only from `TITLE_HINTS` through `anchor_sections`. The fallback to the reranker's first choice is gone: it had turned "does_not_apply" into "depends" for two rental-law sections. Any other section now follows the check's verdict, also a wrong one.
+- `TITLE_HINTS` has two new titles, "מניעת רעש" and "מניעת ריח", so they can be main sections.
+- With the saved planner replies, "מניעת רעש" is now among the candidates for שכנים and is its main section. The main sections for עבודה and קנייה are as before.
+- **"למי פונים"**: whoever is not in `CONTACT_DIRECTORY` shows only the purpose line.
+
+## Plan for the next session, in this order
+
+1. Run `python -m unittest`. Read each model's remaining requests. A full run costs 3 of gpt-oss-20b, 1 of gpt-oss-120b (2 if a retry is needed) and 2 of Qwen. The whole plan needs up to 18 of gpt-oss-20b.
+2. Retrieval only (planner, search, rerank, check; no answer), 65 seconds apart, with `W.retrieve(app.normalize_question(q))` and `W.fitting_sources(...)`. Read the text of the sections, do not only count them:
+   - שכנים: "השכנים עושים רעש חזק כל לילה ואני לא מצליח לישון. מה אפשר לעשות?" Passes with at least 2 relevant sections, about noise and not about renting.
+   - בית ספר, candidate 1: "המורה צעק עליי והעליב אותי מול כל הכיתה. מותר לו?"
+   - בית ספר, candidate 2: "המורה הקריאה את הציונים של כולם בקול מול הכיתה. מותר לה?"
+   - Keep the first school candidate with at least 2 relevant sections from חוק זכויות התלמיד. If neither passes, ship with 3 buttons. Do not invent another question.
+3. Add what passed to `T.EXAMPLES`, in the order 🏫 בית ספר, 💼 עבודה בגיל נוער, 📦 קנייה באינטרנט, 🏠 שכנים, and update `test_examples_only_fill_the_box`.
+4. Answer runs through `app.ask_groq` and `app.complete_answer`, 65 seconds apart: שכנים, the kept school example, עבודה. Check in עבודה that the short answer and section 20 agree on the hours.
+5. Merge `stage-4` into `main` and push only if all of them pass, with 3 or 4 buttons. Otherwise push `stage-4` only.
+6. Never print, log or commit the key.
 
 # Stage 3.6: live-tested, passed, merged into `main`
 

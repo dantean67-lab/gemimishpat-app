@@ -723,6 +723,8 @@ TITLE_HINTS = {
     "הפסקות": "הפסקות ומנוחה ביום העבודה",
     "איסור עבודת לילה": "עבודה בלילה",
     "תשלום שכר עבודה": "שכר לנוער שעבד",
+    "מניעת רעש": "רעש חזק, הפרת שקט, שכנים",
+    "מניעת ריח": "ריח חזק או עשן",
 }
 
 _QUESTION_WORDS = _STOPWORDS | set("מתי מותר עד גם מאיזה איזה צריך נחשב מגיע".split())
@@ -734,8 +736,9 @@ def anchor_sections(ranked: list, listed: list, sub_questions: list) -> list:
     among the choices. The reranker leaves out a different one on each run, even at
     temperature 0. Only titles in TITLE_HINTS count: their words are chosen to match the
     questions. Whether such a section fits the facts is still decided by the check.
-    "anchor" lists the sub-questions of which a section is the main one: the section found here,
-    or the reranker's first choice when there is none."""
+    "anchor" lists the sub-questions of which a section is the main one, and only a section
+    found here is. The reranker's first choice is not: it is a guess, and protecting it from
+    the check let rental-law sections answer a question about noisy neighbours."""
     ranked = [{**s, "answers": list(s.get("answers", [])), "anchor": []} for s in ranked]
     hinted = [
         (s, _token_variants(f"{s['section_title']} {TITLE_HINTS[s['section_title']]}"))
@@ -762,12 +765,7 @@ def anchor_sections(ranked: list, listed: list, sub_questions: list) -> list:
         known["anchor"].append(i)
         if known not in first:
             first.append(known)
-    out = first + ranked
-    for i in range(1, len(sub_questions) + 1):
-        tied = [s for s in out if i in s["answers"]]
-        if tied and not any(i in s["anchor"] for s in tied):
-            tied[0]["anchor"].append(i)
-    return out
+    return first + ranked
 
 
 def _candidate_line(letter: str, sec: dict) -> str:
@@ -1105,13 +1103,46 @@ def format_open_conditions(check: dict) -> str:
 # ---------------------------------------------------------------------------
 # Full pipeline
 # ---------------------------------------------------------------------------
-def find_laws(law_titles: list, keywords: list) -> list:
-    """Steps b + c: verified titles first, then search results; at most 3 laws."""
+def _topic(words: str) -> re.Pattern:
+    """Any of these words, with up to 3 prefix letters. A word that ends in "*" may go on."""
+    forms = "|".join(w.replace("_", r"\s+").replace("*", "[א-ת]*") for w in words.split())
+    return re.compile(rf"(?<![א-ת])[{_PREFIX_LETTERS}]{{0,3}}(?:{forms})(?![א-ת])")
+
+
+# Everyday topics -> the exact Wikisource titles of the laws that cover them. The planner
+# sometimes names other laws. A question fits when every pattern of a row is found in it.
+LAW_HINTS = [
+    ([_topic("רעש* רועש* מרעיש* שכנים שכנה שכנות השכן ריח ריחות מסריח* עשן מעשן מעשנ* עישון")], ["חוק למניעת מפגעים"]),
+    ([_topic('בית_ספר בית_הספר בתי_ספר בתי_הספר ביה"ס ביה״ס תלמיד* מורה מורים מורות מחנכ* מחנך כיתה כיתות כתה')], ["חוק זכויות התלמיד"]),
+    ([_topic("הזמנתי הזמנו הזמנת קניתי קנינו קנית קנייה קניה קניות רכשתי רכשנו רכישה החזר_כספי זיכוי מוכר חנות "
+             "ביטול_עסק* ביטול_הזמנ* ביטול_ה?קני* ביטול_רכיש* ביטול_ה?מנוי (?:לבטל|מבטלים|ביטלתי)_(?:את_)?ה?(?:עסקה|הזמנה|קנייה|קניה|רכישה|מנוי)")],
+     ["חוק הגנת הצרכן", "חוק המכר"]),
+    ([_topic("נוער נער נערה נערים קטין קטינה ילד ילדה חופש_הגדול (?:בן|בת)_1[0-7]"),
+      _topic("עבודה עובד עובדת עובדים לעבוד עבדתי להעסיק העסקה מעסיק* מעביד* משכורת שכר")], ["חוק עבודת הנוער"]),
+    ([_topic("אלימות מכות הכה הכתה היכה היכתה הרביץ הרביצה הרביצו הרבצתי מרביץ מרביצה מרביצים להרביץ דחף דחפה דחפו דחפתי דוחף "
+             "דחיפה דחיפות בעט בעטה בעטו בעיטה סטר סטרה סטירה תקף תקפה תקפו תקיפה אגרוף")], ["חוק העונשין"]),
+]
+
+
+def hinted_laws(question: str) -> list:
+    return list(dict.fromkeys(
+        law for topics, laws in LAW_HINTS if all(t.search(question or "") for t in topics) for law in laws))
+
+
+def find_laws(law_titles: list, keywords: list, hinted: list = ()) -> list:
+    """Steps b + c: verified titles first, at most 3; then the laws that LAW_HINTS adds, which
+    never replace one of those; then, if there are fewer than 2, search results."""
     laws = []
     try:
-        laws.extend(verify_titles(tuple(law_titles)))
+        laws.extend(verify_titles(tuple(law_titles))[:MAX_LAWS])
     except Exception:
         pass
+    try:
+        if hinted:
+            laws.extend(t for t in verify_titles(tuple(hinted)) if t not in laws)
+    except Exception:
+        pass
+    room = max(MAX_LAWS, len(laws))
     try:
         named = bool(laws)
         # Two real laws named by the planner are enough: a third one that only shares words
@@ -1123,7 +1154,7 @@ def find_laws(law_titles: list, keywords: list) -> list:
                 laws.append(t)
     except Exception:
         pass
-    return laws[:MAX_LAWS]
+    return laws[:room]
 
 
 def add_age_question(plan: dict, laws: list, question: str) -> dict:
@@ -1150,7 +1181,7 @@ def retrieve(question: str, on_check=None) -> dict:
     LAST_RETRIEVE_ERROR = None
     plan = plan_query(question)
     try:
-        laws = find_laws(plan["law_titles"], plan["keywords"])
+        laws = find_laws(plan["law_titles"], plan["keywords"], hinted_laws(question))
         if not laws:
             return {"status": "none", "sources": [], "plan": plan, "laws": [], "unanswered": plan["sub_questions"]}
         plan = add_age_question(plan, laws, question)

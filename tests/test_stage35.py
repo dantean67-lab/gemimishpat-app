@@ -252,7 +252,7 @@ class LiveQ1Fixes(unittest.TestCase):
     def test_professions_get_only_a_purpose(self):
         got = app.fix_contacts([{"name": n, "why": "ייעוץ"} for n in
                                 ("עורך דין", "רופא משפחה", "פסיכולוג", "לשכת עורכי הדין")])
-        self.assertEqual([c["how"] for c in got], ["", "", "", T.CONTACT_HOW_FALLBACK])
+        self.assertEqual([c["how"] for c in got], ["", "", "", ""])
 
     def test_trivial_act_never_makes_anyone_liable(self):
         texts = {1: "תקיפה", 2: self.TRIVIAL}

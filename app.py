@@ -400,7 +400,8 @@ def match_contact(name: str, employment: bool = False):
 
 def fix_contacts(raw_contacts: list, employment: bool = False) -> list:
     """Build who_to_contact: a known body gets its own number and link from the
-    directory, anything else gets neither. A body named twice is listed once."""
+    directory. Anything else, also a private person, gets neither and shows only its purpose.
+    A body named twice is listed once."""
     out, listed = [], {}
     for c in raw_contacts:
         if not isinstance(c, dict):
@@ -424,15 +425,9 @@ def fix_contacts(raw_contacts: list, employment: bool = False) -> list:
             listed[entry["label"]] = contact
             out.append(contact)
             continue
-        how, removed = strip_phones(c.get("how", ""))
-        how = str(how).strip()
-        if P.is_profession(name):
-            how = ""
-        elif removed or not how:
-            how = T.CONTACT_HOW_FALLBACK
         clean_name = strip_phones(name)[0].strip()
         if clean_name or why:
-            out.append({"name": clean_name, "how": how, "why": why})
+            out.append({"name": clean_name, "how": "", "why": why})
     return out
 
 
