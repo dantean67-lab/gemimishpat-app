@@ -963,7 +963,7 @@ def _check_cached(message: str, version: str) -> list:
             [{"role": "system", "content": CHECK_PROMPT}, {"role": "user", "content": message}],
             {
                 "temperature": 0,
-                "reasoning_effort": next(efforts),
+                "reasoning_effort": next(efforts, "low"),
                 "max_completion_tokens": 2400,  # careful thinking about 6 sections took over 1,600
                 "response_format": {"type": "json_object"},
             },

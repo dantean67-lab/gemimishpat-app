@@ -471,6 +471,32 @@ class LawyerAdvice(unittest.TestCase):
             self.assertEqual(P.uncite_advice([f"להתייעץ עם {who} [2]"]), [f"להתייעץ עם {who}"])
 
 
+class Retry(unittest.TestCase):
+    def outcome(self, *results):
+        call = mock.Mock(side_effect=results)
+        with mock.patch.object(W.llm.time, "sleep") as sleep:
+            try:
+                return W.llm.retry_once(call), call.call_count, sleep.call_count
+            except Exception as e:
+                return type(e), call.call_count, sleep.call_count
+
+    def test_short_rate_limit_after_a_cut_off_reply_is_waited_out(self):
+        """Live run 11: Q1 showed no answer because of a 3-second limit on the second try."""
+        limited = W.llm.RateLimited
+        self.assertEqual(self.outcome(W.llm.CutOff(), limited(3.0), "ok"), ("ok", 3, 1))
+        self.assertEqual(self.outcome(W.llm.CutOff(), limited(900)), (limited, 2, 0))
+        self.assertEqual(self.outcome(limited(3.0), limited(3.0)), (limited, 2, 1))
+        self.assertEqual(self.outcome(W.llm.CutOff(), W.llm.CutOff()), (W.llm.CutOff, 2, 0))
+
+
+    def test_a_third_try_still_thinks_less(self):
+        app.ask_groq.clear()
+        replies = [W.llm.CutOff(), W.llm.RateLimited(3.0), '{"short_answer": "כן"}']
+        with mock.patch.object(app, "chat_json", side_effect=replies) as chat, mock.patch.object(W.llm.time, "sleep"):
+            self.assertEqual(app.ask_groq("ש", False, "t3", "", ""), replies[-1])
+        self.assertEqual([c.args[2]["reasoning_effort"] for c in chat.call_args_list], ["medium", "low", "low"])
+
+
 class Network(unittest.TestCase):
     def test_blocked(self):
         with self.assertRaises(AssertionError):

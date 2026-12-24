@@ -97,17 +97,27 @@ def chat_json(model: str, messages: list, params: dict, timeout: float = 60) -> 
     raise GroqFailed()
 
 
+def _wait_or_raise(e: RateLimited) -> None:
+    if e.retry_after is None or e.retry_after > MAX_RETRY_WAIT:
+        raise e
+    time.sleep(e.retry_after + 0.5)
+
+
 def retry_once(call):
     """Run call(); if it fails, run it once more, after the wait Groq asked for if that is
-    short. A long rate limit is raised at once."""
+    short. A long rate limit is raised at once. When the first try failed for another reason, a
+    short rate limit on the second is waited out too: that request never reached the model."""
     try:
         return call()
     except MissingKey:
         raise
     except RateLimited as e:
-        if e.retry_after is None or e.retry_after > MAX_RETRY_WAIT:
-            raise
-        time.sleep(e.retry_after + 0.5)
+        _wait_or_raise(e)
+        return call()
     except Exception:
         pass
+    try:
+        return call()
+    except RateLimited as e:
+        _wait_or_raise(e)
     return call()

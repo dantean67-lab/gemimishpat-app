@@ -184,7 +184,7 @@ def ask_groq(
         {"role": "user", "content": user_msg},
     ]
     efforts = iter([ANSWER_PARAMS["reasoning_effort"], "low"])  # after a cut-off answer, think less
-    raw = retry_once(lambda: chat_json(MODEL, messages, {**ANSWER_PARAMS, "reasoning_effort": next(efforts)}))
+    raw = retry_once(lambda: chat_json(MODEL, messages, {**ANSWER_PARAMS, "reasoning_effort": next(efforts, "low")}))
     if english_words(raw):
         # The model occasionally drops an English word mid-sentence. Ask once more.
         retry = messages + [
