@@ -40,6 +40,47 @@ def _map_strings(value, fn):
     return value
 
 
+_CLUSTER = re.compile(r"\[\d+\](?:\s*\[\d+\])+")
+
+
+def _sorted_cluster(m) -> str:
+    """"[5][1][5]" -> "[1][5]"."""
+    return "".join(f"[{n}]" for n in sorted({int(n) for n in CITE.findall(m[0])}))
+
+
+_LETTER_CITE = re.compile(r"(?<![א-ת])(ו?)([בלמהש])[-־]?(?=\[\d+\])")
+_LETTER_WORD = {"ב": "בחוק ", "ל": "לחוק ", "מ": "מהחוק ", "ה": "החוק ", "ש": "שבחוק "}
+
+
+def detach_citations(value):
+    """"לפי ההגדרה ב[1]" -> "לפי ההגדרה בחוק [1]"; "תקיפה[1]" -> "תקיפה [1]"."""
+
+    def fix(text):
+        text = _LETTER_CITE.sub(lambda m: m[1] + _LETTER_WORD[m[2]], text)
+        text = re.sub(r"(?<![א-ת])ו[-־]?(?=\[\d+\])", "", text)  # "[1] ו[2]" -> "[1] [2]"
+        return re.sub(r"(?<=[א-ת\d\"״)])(?=\[\d+\])", " ", text)
+
+    return _map_strings(value, fix)
+
+
+MAX_SHORT_CITATIONS = 3
+
+
+def limit_citations(text: str, limit: int = MAX_SHORT_CITATIONS) -> str:
+    """At most `limit` different sources. Each sentence keeps its first one before any gets
+    a second; the explanation below still cites the rest."""
+    per_sentence = [list(dict.fromkeys(CITE.findall(s))) for s in split_sentences(text)]
+    keep = []
+    for place in range(max(map(len, per_sentence), default=0)):
+        for cites in per_sentence:
+            if place < len(cites) and cites[place] not in keep and len(keep) < limit:
+                keep.append(cites[place])
+    if len({n for c in per_sentence for n in c}) <= limit:
+        return text
+    text = CITE.sub(lambda m: m[0] if m[1] in keep else "", text)
+    return re.sub(r"\s+(?=[.,;:!?]|$)", "", text)
+
+
 def renumber_citations(data: dict, sources: list) -> tuple:
     """Number citations 1, 2, 3… by first appearance, with no gaps.
 
@@ -58,7 +99,7 @@ def renumber_citations(data: dict, sources: list) -> tuple:
 
     def fix(text):
         text = CITE.sub(lambda m: f"[{order[int(m[1])]}]" if int(m[1]) in order else "", text)
-        return re.sub(r"(\[\d+\])(?:\s*\1)+", r"\1", text)  # the same source twice in a row
+        return _CLUSTER.sub(_sorted_cluster, text)
 
     out = {k: (_map_strings(v, fix) if k in CITED_PARTS else v) for k, v in data.items()}
     cited = [{**by_n[n], "n": new} for n, new in order.items()]
@@ -175,6 +216,31 @@ def remove_unfit(data: dict, check: dict) -> dict:
 _CONDITIONAL = re.compile(r"(?<![א-ת])ו?(?:אם|רק|כאשר|תלוי|תלויה|בתנאי|אלא|ייתכן|עלול|עלולה)(?![א-ת])")
 
 
+_NO_OTHER_WAY = re.compile(r"(?:ללא|בלי|אין|לא (?:הי[יו]?תה|היה|נותרה))\s+(?:לו\s+|לה\s+|כל\s+)*(?:דרך|ברירה|אפשרות)\s+אחרת")
+
+_TRIVIAL = re.compile(r"קל(?:ת|י)?[- ]ערך|זוטי|של מה בכך|פעוט")
+_LIABLE = re.compile(r"(?<![א-ת])(?:אחראי|אחראית|נושא|נושאת|יישא|תישא|חייב|חייבת|אשם|אשמה)(?![א-ת])")
+_NOT_LIABLE = re.compile(r"(?<![א-ת])[וש]?(?:לא|אין|אינו|אינה|פטור|פטורה|אלא|אם|ייתכן|תלוי|תלויה)(?![א-ת])")
+
+
+def check_trivial_act(data: dict, texts: dict) -> dict:
+    """The trivial-act rule only ever frees someone from liability. Its citation is removed from a
+    sentence that does not speak of a trivial act, or that uses it to hold someone liable."""
+    trivial = {n for n, text in texts.items() if "המעשה הוא קל ערך" in text}
+    if not trivial:
+        return data
+
+    def fix(sentence):
+        if not trivial & {int(n) for n in CITE.findall(sentence)}:
+            return sentence
+        if _TRIVIAL.search(sentence):
+            return "" if _LIABLE.search(sentence) and not _NOT_LIABLE.search(sentence) else sentence
+        sentence = CITE.sub(lambda m: "" if int(m[1]) in trivial else m[0], sentence)
+        return re.sub(r"\s+(?=[.,;:!?]|$)", "", sentence)
+
+    return _edit_claims(data, fix)
+
+
 MAX_SHORT_WORDS = 40  # the prompt asks for 35
 
 
@@ -195,12 +261,22 @@ def require_defence_condition(data: dict, open_texts: dict) -> dict:
     def cites(text):
         return bool(group & {int(n) for n in CITE.findall(text)})
 
+    def wrong_test(sentence):
+        """"No other way" is a condition of necessity, not of self-defence."""
+        about = defence in {int(n) for n in CITE.findall(sentence)} or (
+            "הגנ" in sentence and "צורך" not in sentence and not CITE.search(sentence))
+        return about and bool(_NO_OTHER_WAY.search(sentence))
+
     def verdict(sentence):
         # "unless he proves it" is wrong too: a defendant only has to raise a reasonable doubt
-        return cites(sentence) and (not _CONDITIONAL.search(sentence) or bool(re.search("יוכיח|להוכיח", sentence)))
+        return wrong_test(sentence) or cites(sentence) and (not _CONDITIONAL.search(sentence) or bool(re.search("יוכיח|להוכיח", sentence)))
 
     out = dict(data)
     out["law_explanation"] = _edit_sentences(data.get("law_explanation") or "", lambda s: "" if verdict(s) else s)
+    law = as_text(data.get("law_explanation"))
+    if any(map(wrong_test, split_sentences(law))) and not cites(as_text(out["law_explanation"])):
+        position = T.DEFENCE_POSITION.format(cite=f"[{defence}]")  # the rule itself must not vanish
+        out["law_explanation"] = f"{as_text(out['law_explanation'])} {position}".strip()
     people, used = [], False
     for p in data.get("people") or []:
         position = p.get("legal_position") if isinstance(p, dict) else None
@@ -213,11 +289,12 @@ def require_defence_condition(data: dict, open_texts: dict) -> dict:
     out["people"] = people
     short = as_text(data.get("short_answer"))
     # Read as a whole: the citations at its end also cover the parts before a semicolon.
-    fine = cites(short) and re.search(r"(?<![א-ת])רק(?![א-ת])", short) and len(short.split()) <= MAX_SHORT_WORDS
+    fine = cites(short) and not _NO_OTHER_WAY.search(short) and re.search(r"(?<![א-ת])רק(?![א-ת])", short) and len(short.split()) <= MAX_SHORT_WORDS
     if (used or cites(short)) and not fine:
         kept = next((s for s in split_sentences(short) if CITE.search(s) and not cites(s) and ";" not in short), "")
         if not kept:  # the rule that was cited without the defence, e.g. "הדחיפה היא תקיפה [1]"
-            kept = next((s for s in split_sentences(as_text(out["law_explanation"])) if CITE.search(s) and not cites(s)), "")
+            kept = next((s for s in split_sentences(as_text(out["law_explanation"]))
+                         if CITE.search(s) and not cites(s) and not _NO_OTHER_WAY.search(s)), "")
         kept = re.sub(r"(?<=[א-ת\]])$", ".", kept.strip())
         out["short_answer"] = f"{kept} {T.DEFENCE_SHORT} [{defence}].".strip()
     return out
@@ -473,6 +550,54 @@ def is_mentioned(who: str, question: str) -> bool:
     """Does the user's text contain this person at all?"""
     first = re.search(r"[א-ת]+", str(who))
     return bool(first) and any(_roots(first[0]) & _roots(w) for w in re.findall(r"[א-ת]+", question))
+
+
+def is_profession(name: str) -> bool:
+    """"עורך דין", "רופא משפחה"; not "לשכת עורכי הדין", which is a body."""
+    return any(re.match(rf"\s*ה?{re.escape(p)}(?![א-ת])", str(name)) for p in T.PROFESSIONS)
+
+
+# ---------------------------------------------------------------------------
+# Whoever was harmed is described first as the one harmed
+# ---------------------------------------------------------------------------
+_ABOUT_HER = re.compile(r"(?<![א-ת])(?:אותה|בה|לה|עליה|ממנה)(?![א-ת])")
+_ABOUT_HIM = re.compile(r"(?<![א-ת])(?:אותו|בו|לו|עליו|ממנו)(?![א-ת])")
+_SAYS_HARMED = re.compile(r"(?<![א-ת])[והש]*(?:נפגע|נפגעת|נפגעה|קורבן|קרבן|הותקף|הותקפה)(?![א-ת])")
+
+
+def check_harmed(person: dict, question: str) -> dict:
+    """Keep "harmed" only when it is made of the user's own words."""
+    known = set().union(*(_roots(w) for w in re.findall(r"[א-ת]+", question)))
+    words = [w for w in re.findall(r"[א-ת]{2,}", person.get("harmed", ""))
+             if w not in _PLAIN_WORDS and not _ABOUT_HER.fullmatch(w) and not _ABOUT_HIM.fullmatch(w)]
+    if words and all(_roots(w) & known for w in words):
+        return person
+    return {k: v for k, v in person.items() if k != "harmed"}
+
+
+def describe_harmed(people: list, planned: list) -> list:
+    """Open the position of each harmed person with what was done to them, unless the
+    model's first sentence already says they were harmed."""
+
+    def name(who):
+        words = re.findall(r"[א-ת]+", str(who))
+        return re.sub(r"^ה(?=[א-ת]{2})", "", words[0]) if words else ""
+
+    by_name = {}
+    for p in planned:
+        by_name.setdefault(name(p["who"]), []).append(p.get("harmed", ""))
+    out = []
+    for p in people:
+        harm = by_name.get(name(p.get("who")), []) if isinstance(p, dict) else []
+        if len(harm) == 1 and harm[0]:  # two people with the same name: do not guess
+            position = as_text(p.get("legal_position"))
+            first = (split_sentences(position) or [""])[0]
+            if not _SAYS_HARMED.search(first):
+                title = "היא הנפגעת" if _ABOUT_HER.search(harm[0]) else (
+                    "הוא נפגע" if _ABOUT_HIM.search(harm[0]) else "מי שנפגע")
+                p = {**p, "legal_position": f"{title}: {harm[0]}. {position}".strip()}
+        out.append(p)
+    return out
 
 
 _CHILD_DOES = re.compile(r"(?<![א-ת])((?:[ולבשמ]?ה)?(?:ילד|ילדה|נער|נערה|אב|אבא|אמא)) (ש[א-ת]{3,})(?![א-ת])")

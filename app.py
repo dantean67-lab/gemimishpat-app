@@ -405,7 +405,9 @@ def fix_contacts(raw_contacts: list, employment: bool = False) -> list:
             continue
         how, removed = strip_phones(c.get("how", ""))
         how = str(how).strip()
-        if removed or not how:
+        if P.is_profession(name):
+            how = ""
+        elif removed or not how:
             how = T.CONTACT_HOW_FALLBACK
         clean_name = strip_phones(name)[0].strip()
         if clean_name or why:
@@ -724,6 +726,7 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
     data = {k: v for k, v in data.items() if k != "covered"}
     data, _ = apply_section_refs(data, sources)
     data, _ = apply_citations(data, {s["n"] for s in sources})
+    data = P.detach_citations(data)
     has_minor = any(p.get("age_group") in ("minor", "unknown") for p in plan.get("people", []))
     data = sanitize_answer(data, has_minor, P.is_employment(plan, sources))
     data = P.fix_citation_wording(P.fix_number_gender(P.fix_under_12(P.remove_unfit(data, check))))
@@ -734,6 +737,9 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
         for p in data["people"]:
             if isinstance(p, dict) and p.get("who"):
                 p["who"] = P.own_words_label(p["who"], question)
+
+        data["people"] = P.describe_harmed(data["people"], plan.get("people", []))
+    data = P.check_trivial_act(data, {s["n"]: s["text"] for s in sources})
 
     # A refusal, an off-topic question or a self-harm message gets no legal extras.
     words = []
@@ -752,6 +758,7 @@ def finalize_answer(data: dict, retrieval: dict, self_harm: bool = False, questi
         data["uncertainty"] = P.add_unanswered(data["uncertainty"], clean(unanswered))
         words = clean(plan.get("search_words", []))
     # Last: the steps above may remove a citation, and that must not leave a gap.
+    data["short_answer"] = P.limit_citations(P.as_text(data.get("short_answer")))
     data, cited, uncited = P.renumber_citations(data, sources)
     return data, cited, uncited, words
 

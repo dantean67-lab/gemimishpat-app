@@ -203,6 +203,65 @@ class Defence(unittest.TestCase):
         self.assertEqual(got, T.MISSING_LINE.format(q=T.AGE_MISSING))
 
 
+class LiveQ1Fixes(unittest.TestCase):
+    TRIVIAL = "לא יישא אדם באחריות פלילית למעשה, אם, לאור טיבו של המעשה, המעשה הוא קל ערך."
+    Q = "ילדה נתנה לחברה לעקוף בתור. ילד דחף אותה ובעט בה. האבא משך את הילד וזרק אותו על כיסא"
+
+    def test_harmed_person_comes_first(self):
+        plan = [W._parse_people([{"who": w, "age_group": "minor", "harmed": h}])[0] for w, h in
+                (("הילדה", "דחפו אותה ובעטו בה"), ("הילד", "משכו אותו וזרקו אותו על כיסא"), ("האבא", ""))]
+        plan = [P.check_harmed(p, self.Q) for p in plan]
+        self.assertIn("HARMED: דחפו אותה ובעטו בה", W.format_people_for_prompt(plan))
+        data, *_ = app.finalize_answer({"law_explanation": "זו תקיפה [1].", "people": [
+            {"who": "הילדה", "legal_position": "המעשה שלה אינו נחשב תקיפה לפי ההגדרה ב[1]"},
+            {"who": "הילד", "legal_position": "הוא נפגע מהאב, אבל דחף [1]"},
+            {"who": "האבא", "legal_position": "זו תקיפה[1]"}]}, retrieval([src(1)], people=plan), question=self.Q)
+        self.assertEqual([p["legal_position"] for p in data["people"]], [
+            "היא הנפגעת: דחפו אותה ובעטו בה. המעשה שלה אינו נחשב תקיפה לפי ההגדרה בחוק [1]",
+            "הוא נפגע מהאב, אבל דחף [1]", "זו תקיפה [1]"])
+
+    def test_harm_that_the_user_did_not_describe_is_dropped(self):
+        self.assertNotIn("harmed", P.check_harmed({"who": "הילדה", "harmed": "חנקו אותה"}, self.Q))
+
+    def test_detached_citations(self):
+        for given, want in {"לפי ההגדרה ב[1]": "לפי ההגדרה בחוק [1]", "כתוב ב-[2].": "כתוב בחוק [2].",
+                            "תקיפה[1][2]": "תקיפה [1][2]", "של[1]": "של [1]", "לפי [1] ו[2]": "לפי [1] [2]"}.items():
+            self.assertEqual(P.detach_citations(given), want)
+
+    def test_section_reference_is_not_left_glued(self):
+        data, *_ = app.finalize_answer({"law_explanation": "ההגדרה מופיעה בסעיף 378."}, retrieval([src(1, num="378")]))
+        self.assertEqual(data["law_explanation"], "ההגדרה מופיעה בחוק [1].")
+
+    def test_clusters_ascend_and_short_answer_has_three(self):
+        data, cited, _ = P.renumber_citations(
+            {"short_answer": "א [7].", "law_explanation": "ב [5]. ג [9]. ד [9][5][7][5]."}, [src(i) for i in range(1, 10)])
+        self.assertTrue(data["law_explanation"].endswith("ד [1][2][3]."))
+        self.assertEqual(P.limit_citations("א [1][5][4][3]."), "א [1][5][4].")
+        self.assertEqual(P.limit_citations("א [1][2][3]. ב [4]."), "א [1][2]. ב [4].")
+
+    def test_professions_get_only_a_purpose(self):
+        got = app.fix_contacts([{"name": n, "why": "ייעוץ"} for n in
+                                ("עורך דין", "רופא משפחה", "פסיכולוג", "לשכת עורכי הדין")])
+        self.assertEqual([c["how"] for c in got], ["", "", "", T.CONTACT_HOW_FALLBACK])
+
+    def test_trivial_act_never_makes_anyone_liable(self):
+        texts = {1: "תקיפה", 2: self.TRIVIAL}
+        for given, want in {"הילד נושא באחריות פלילית [1][2].": "הילד נושא באחריות פלילית [1].",
+                            "הוא אחראי כי המעשה קל ערך [2].": "",
+                            "אם המעשה קל ערך, אין אחריות פלילית [2].": "אם המעשה קל ערך, אין אחריות פלילית [2]."}.items():
+            self.assertEqual(P.check_trivial_act({"law_explanation": given}, texts)["law_explanation"], want)
+
+    def test_no_other_way_belongs_to_necessity(self):
+        necessity = "מותר לפעול מתוך צורך רק אם לא הייתה דרך אחרת [2]."
+        data = P.require_defence_condition({
+            "short_answer": "לאב היה מותר להתערב רק אם לא הייתה לו דרך אחרת [1].",
+            "law_explanation": f"הגנה עצמית מותרת רק ללא דרך אחרת [1]. {necessity}",
+            "people": [{"who": "האב", "legal_position": "מותר רק אם אין דרך אחרת [1]"}]}, {1: DEFENCE, 2: "צורך: ולא היתה לו דרך אחרת"})
+        self.assertEqual(data["short_answer"], f"{T.DEFENCE_SHORT} [1].")
+        self.assertEqual(data["law_explanation"], f"{necessity} {T.DEFENCE_POSITION.format(cite='[1]')}")
+        self.assertEqual(data["people"][0]["legal_position"], T.DEFENCE_POSITION.format(cite="[1]"))
+
+
 class Quantities(unittest.TestCase):
     def test_reading(self):
         self.assertEqual(P.quantities("ארבעה עשר ימים, 5% או 100 שקלים חדשים, שלושים ושש שעות, תוך שבועיים"),

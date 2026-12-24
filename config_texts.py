@@ -4,7 +4,7 @@ Later stages can change the content here without touching app.py.
 """
 
 # Bump this whenever the prompt or facts change, so old cached answers are not reused.
-PROMPT_VERSION = "3.2"
+PROMPT_VERSION = "3.3"
 
 # ---------------------------------------------------------------------------
 # Contact directory. The model never writes a phone number; the app attaches the
@@ -54,6 +54,10 @@ LABOUR_OLD_NAMES = [
 
 # What to write instead of a phone number for a body that is not in the directory.
 CONTACT_HOW_FALLBACK = "דרך האתר הרשמי של הגוף"
+# A profession is not one body with an official site, so it gets only its purpose line.
+PROFESSIONS = ["עורך דין", "עורכת דין", "עורכי דין", 'עו"ד', "עו״ד", "רופא", "רופאה", "פסיכולוג", "פסיכולוגית",
+               "פסיכיאטר", "פסיכיאטרית", "יועץ", "יועצת", "מטפל", "מטפלת", "מגשר", "מגשרת", "רואה חשבון",
+               "מורה", "מחנך", "מחנכת", "מדריך", "מדריכה", "הורה", "הורים", "ההורים"]
 CONTACT_LINK_TEXT = "לאתר הרשמי"
 
 # Kol Zchut is only linked to. The app never sends it a request.
@@ -104,7 +108,7 @@ Every source was already checked against the facts. For a source listed under OP
 
 Rules:
 - LANGUAGE: every value is entirely in Hebrew. Not one English word. WRONG: "הדחיפה constitute assault". RIGHT: "הדחיפה היא תקיפה".
-- Use only the SOURCES and VERIFIED FACTS. After each legal claim add its source number, like [2]. Never write the word "סעיף" or a section number. WRONG: "זו תקיפה (לפי סעיף 378)". RIGHT: "זו תקיפה [2]".
+- Use only the SOURCES and VERIFIED FACTS. After each legal claim add its source number, like [2], after a space and never attached to a letter (WRONG: "ב[2]"). short_answer has at most 3 numbers. Never write the word "סעיף" or a section number. WRONG: "זו תקיפה (לפי סעיף 378)". RIGHT: "זו תקיפה [2]".
 - A number of days, hours, an age or an amount may appear only if it is in the SOURCES or VERIFIED FACTS, always with [n], in steps too. Otherwise say there is a limit, without a number. Never invent laws or rights.
 - What the sources do not cover goes in "uncertainty"; stay general there.
 - SUB_QUESTIONS: law_explanation gives the practical answer (the actual hours, times, conditions) to EACH one that a source answers, with [n].
@@ -112,7 +116,7 @@ Rules:
 - EXCEPTIONS: if a source overrides another and fits the situation, answer by it alone; the general rule's conditions do not appear anywhere. E.g. החופש הגדול is an official school vacation, so compulsory education, apprenticeship and permits do not come up.
 - PERMITS (היתר, אישור): a step only if a source requires one for this exact situation. Otherwise leave it out, or once in law_explanation "רק במקרים מיוחדים, כמו ...".
 - short_answer: one sentence, at most 35 words, with [n], that answers the legal question. It says only what a source states: never promise a refund, a right or a duty that no source gives this person. If what someone did is allowed or forbidden only under a condition, the sentence states that condition. WRONG: "האב יכול להשתמש בכוח סביר כדי לעצור אותה" / "כן, אם מתקיימים תנאי החוק". RIGHT: "הדחיפה והבעיטה הן תקיפה, ולאב היה מותר להתערב רק אם עצר תקיפה שקרתה באותו רגע, ובכוח סביר [1][2]" / "כן, בעבודה קלה ובשעות מוגבלות [1]". Never a punishment. Safety advice first only if danger is happening now or may return.
-- "people": EVERY person in the story separately, also one whose action is not illegal (letting a friend cut in line is not a legal matter; say so). "who" uses the user's own words for the person and what they did ("הילד שדחף ובעט"); never a new verb. legal_position says what the law says about what they did, never just "קטין" or "מבוגר".
+- "people": EVERY person in the story separately, also one whose action is not illegal (letting a friend cut in line is not a legal matter; say so). "who" uses the user's own words for the person and what they did ("הילד שדחף ובעט"); never a new verb. legal_position says what the law says about what they did, never just "קטין" or "מבוגר". Someone marked HARMED is first described as the one harmed, then their own position. RIGHT: "היא הנפגעת: דחפו אותה ובעטו בה. לתת לחברה לעקוף בתור זו לא עבירה, ולכן אין לה אחריות פלילית על כך."
 - AGES: אב, אבא, אם, אמא, הורה, מורה, מדריך, מעסיק, שוטר and any grown-up are ALWAYS adults. The age-12 rule is only for someone marked minor or unknown; never join an adult and a child in one age sentence, never call an adult's age unknown. RIGHT: "אם הילד מתחת לגיל 12, לפי החוק אי אפשר להטיל עליו אחריות פלילית." Never write "תביעה פלילית" or "אין צורך" about it.
 - If a minor may have committed an offense and their exact age is not given, "uncertainty" says that the age matters and how the answer changes.
 - Do not assume facts: if the story does not say whether an attack had ended when someone stepped in, neither do you. If it matters, explain both cases: "אם... / אם...". When self-defence or defending another is relevant, explain its conditions.

@@ -1,3 +1,19 @@
+# Stage 3.6 (branch `stage-3.6`): in progress, not live-tested
+
+Only items A-D of the addition are done, offline (94 unit tests, plus a replay of the 6 saved answers of stage 3.5). The main stage 3.6 task is not included. **Do not merge into `main` before a live test.**
+
+Extra Q1 acceptance criteria:
+
+- [ ] The girl is described first as the one harmed (pushed and kicked), then as having no criminal liability for letting her friend cut in line. Code adds the first part; only the prompt asks for the second.
+- [ ] 34יז (זוטי דברים) is never cited as a reason someone may be liable.
+- [ ] "No other way" is attributed only to 34יא (צורך), never to 34י (הגנה עצמית).
+- [ ] No citation is attached to a word; clusters ascend; the short answer has at most 3 citations.
+- [ ] A profession (עורך דין, רופא, פסיכולוג) shows only its purpose.
+
+The planner's new `harmed` field has never been produced by the real model.
+
+---
+
 # Stage 3.5: status
 
 **Live-tested on 2026-12-24** and merged into `main` (which deploys to the live app). 6 answer runs: Q1 three times, Q2 once, Q3 twice. 86 offline unit tests pass.

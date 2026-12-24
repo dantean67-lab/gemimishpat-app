@@ -32,7 +32,7 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 PLANNER_MODEL = "openai/gpt-oss-20b"
-PLANNER_VERSION = "3.2"
+PLANNER_VERSION = "3.3"
 SPLIT_VERSION = "3.0"  # bump when split_sections changes, so cached laws are split again
 
 MAX_LAWS = 3
@@ -81,14 +81,14 @@ def _api_get_once(params: dict) -> dict:
 # a) Query planning (small model)
 # ---------------------------------------------------------------------------
 PLANNER_PROMPT = """Plan a search in the Israeli law book for a legal question. Return ONLY JSON:
-{"law_titles": [...], "keywords": [...], "sub_questions": [...], "search_words": [...], "topic": "employment|other", "people": [{"who": "...", "age_group": "adult|minor|unknown"}]}
+{"law_titles": [...], "keywords": [...], "sub_questions": [...], "search_words": [...], "topic": "employment|other", "people": [{"who": "...", "age_group": "adult|minor|unknown", "harmed": "..."}]}
 - law_titles: up to 3 real Israeli laws likely to apply, Hebrew short title without year ("חוק העונשין", "חוק עבודת הנוער"). Omit any law you are not sure exists. Common areas: buying a product or service -> חוק הגנת הצרכן, חוק המכר; renting a home -> חוק השכירות והשאילה; wages -> חוק הגנת השכר, חוק שכר מינימום; insult or rumours -> חוק איסור לשון הרע; photos and privacy -> חוק הגנת הפרטיות; school -> חוק זכויות התלמיד.
 - keywords: up to 8 Hebrew terms as they appear IN THE LAW, never the story's own words. Name the legal concept first (דחף ובעט -> תקיפה; משך וזרק ילד -> תקיפה, הגנה על אדם אחר; עבודה של בן 15 -> העסקת נוער, שעות עבודה), then give each concept twice: noun and verb/participle.
   Good pairs: "תקיפה","תוקף" | "העסקה","מעסיק" | "הגנה עצמית","מתגונן" | "אחריות פלילית","אחראי" | "אי־התאמה","ממכר" | "ביטול עסקה","מכר מרחוק". These show the format: use only concepts this question is about.
 - sub_questions: 2 to 5 short Hebrew phrases, each one concrete practical question a person in this situation needs the LAW to answer. When a minor works, always these five: "גיל עבודה מותר", "שעות עבודה ביום ובשבוע", "עבודה בלילה", "הפסקות ומנוחה", "תשלום שכר לנוער וגובה השכר" (for vacation work the first is "גיל עבודה מותר בחופשה"). For a fight: "מה נחשב תקיפה", "מתי מותר להגן על אדם אחר בכוח", "מאיזה גיל יש אחריות פלילית". For a purchase that went wrong: "מתי מוצר נחשב לא תקין (אי־התאמה)", "ביטול העסקה ועד מתי", "מה המוכר צריך להחזיר". One topic per phrase, no names, no duplicates.
 - search_words: 2 or 3 everyday Hebrew words naming the topic, for a rights-website search ("עבודת נוער", "חופשת קיץ").
 - topic: "employment" if the question is about work, wages or an employer; otherwise "other".
-- people: everyone the story mentions, each "who" in the user's own words, never a new verb, and nobody the story does not mention (the list may be empty). Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint."""
+- people: everyone the story mentions, each "who" in the user's own words, never a new verb, and nobody the story does not mention (the list may be empty). Parent, teacher, counselor, employer or any grown-up = "adult"; child, pupil, youth, teenager = "minor"; "unknown" only if the story gives no hint. "harmed": if someone used force on this person or hurt them, what was done to them, in the user's own verbs, as a short Hebrew clause ("דחפו אותה ובעטו בה"); otherwise ""."""
 
 AGE_GROUPS = ("adult", "minor", "unknown")
 
@@ -125,11 +125,16 @@ def _parse_people(raw_people) -> list:
         if isinstance(p, dict):
             who = str(p.get("who", "")).strip()
             age = str(p.get("age_group", "")).strip().lower()
+            harmed = p.get("harmed")
         else:
-            who, age = str(p).strip(), ""
+            who, age, harmed = str(p).strip(), "", ""
         if not who:
             continue
-        people.append({"who": who, "age_group": age if age in AGE_GROUPS else "unknown"})
+        person = {"who": who, "age_group": age if age in AGE_GROUPS else "unknown"}
+        harmed = harmed.strip(" .") if isinstance(harmed, str) else ""
+        if re.search(r"[א-ת]{2}", harmed) and len(harmed) <= 80:
+            person["harmed"] = harmed
+        people.append(person)
     return people[:8]
 
 
@@ -180,7 +185,7 @@ def plan_query(question: str) -> dict:
         plan = {
             **plan,
             "people": [
-                {**p, "who": P.own_words_label(p["who"], question)}
+                P.check_harmed({**p, "who": P.own_words_label(p["who"], question)}, question)
                 for p in plan["people"] if P.is_mentioned(p["who"], question)
             ],
             "sub_questions": list(dict.fromkeys(P.own_words_text(s, question) for s in plan["sub_questions"])),
@@ -197,7 +202,7 @@ def format_people_for_prompt(people: list) -> str:
         return "PEOPLE: not identified."
     lines = ["PEOPLE (age_group comes from the story; only \"minor\" or \"unknown\" may be treated as possibly under 12):"]
     for p in people:
-        lines.append(f"- {p['who']}: {p['age_group']}")
+        lines.append(f"- {p['who']}: {p['age_group']}" + (f"; HARMED: {p['harmed']}" if p.get("harmed") else ""))
     return "\n".join(lines)
 
 

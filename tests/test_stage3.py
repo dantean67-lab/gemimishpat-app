@@ -52,8 +52,8 @@ class Renumber(unittest.TestCase):
         self.assertEqual([s["section_number"] for s in cited], ["5", "4", "3", "2", "1"])
 
     def test_swapped_numbers_are_not_replaced_twice(self):
-        data, _, _ = P.renumber_citations({"law_explanation": "[2] [1] [2]"}, [src(1), src(2)])
-        self.assertEqual(data["law_explanation"], "[1] [2] [1]")
+        data, _, _ = P.renumber_citations({"law_explanation": "[2] א [1] ב [2]"}, [src(1), src(2)])
+        self.assertEqual(data["law_explanation"], "[1] א [2] ב [1]")
 
     def test_unknown_and_repeated(self):
         data, cited, _ = P.renumber_citations({"law_explanation": "א [9] ב [2][2]"}, [src(1), src(2)])
