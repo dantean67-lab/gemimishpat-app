@@ -1,3 +1,38 @@
+# Stage 4: on branch `stage-4`, not merged
+
+2026-12-24. 188 offline tests pass. The work was not merged because two examples did not pass their check and the live answer about neighbours was wrong. `main` is still `d78848e`.
+
+**Retrieval-only checks of the example questions**
+
+| Example | Fitting sections | Result |
+|---|---|---|
+| עבודה | חוק עבודת הנוער 2א, 20, 24, 22, 40א | passed |
+| קנייה | חוק המכר 11; חוק הגנת הצרכן 14ג, 14ה | passed (retrieval only) |
+| שכנים | חוק השכירות והשאילה 11, 23 | **failed**: landlord and tenant rules, nothing about noise. Same result twice |
+| בית ספר (השעיה) | חוק זכויות התלמיד 10, 7, 6 | **failed**: 6 and 7 are only about permanent removal, 10 is general |
+| בית ספר (תשלומי הורים) | חוק זכויות התלמיד 9 | **failed**: one section, about state matriculation exams |
+
+Only the two that passed are in `T.EXAMPLES`. The grid holds two in a row, so four give 2×2 (seen in a browser at 390px).
+
+**Live answers:** עבודה was right except for its hours, which contradicted section 20 ("the law sets no exact number"). Fixed afterwards and checked by tests and by replaying the saved reply, not by a new run. שכנים answered from the rental law: it sends the reader to a landlord.
+
+What changed:
+
+- **Hebrew repair** in the faithfulness request (`grammar`, `accept_grammar`): numbers, citations, quotes and words that carry the legal meaning must stay, and at most 15% of the letters may change (5 letters in a short sentence). Sentences without a citation are sent too, as "(language only)". None of our fixers made the four slips.
+- **"מלשון החוק"**: quotes are in `law_quotes`, shown in their own block. A definition is quoted only if it holds a time, an age or an amount. 14ג is quoted from (ג) (`MAIN_SUBSECTION`).
+- **`state_limits`**: a step that sends the reader to the regulations becomes the limit in the cited section. `_say_hours` adds the general limit to the short answer. That hours of holiday work are set by regulations is true (2א) and stays.
+- Ministry and minister names become the מינהל only where someone is contacted; regulations are the minister's.
+- "המשרד להגנת הצרכן" is corrected; the plural fixer knows כש, לכש and more verbs.
+- Page: example buttons, `st.status` steps, amber card, citations set apart from the word.
+
+To do next for stage 4:
+
+- [ ] שכנים: the planner names the privacy and rental laws. The right one, חוק למניעת מפגעים (section 2, מניעת רעש), is on Wikisource and loads. Needs a change to retrieval, which was out of scope.
+- [ ] The section check called both rental sections "does_not_apply", but the rule from stage 3.6 (a main section is rejected only with a quote from the question) turned that into "depends". That rule protects sections 20 and 24, and here it let a wrong law through.
+- [ ] A school example that passes.
+- [ ] Live run of עבודה on the hours fix. Live run of קנייה (no answer run in stage 4).
+- [ ] A private person ("בעל הבית") gets the line "דרך האתר הרשמי של הגוף".
+
 # Stage 3.6: live-tested, passed, merged into `main`
 
 Live-tested on 2026-12-24, 16 answer runs. In the last round (runs 14 to 16, one per question, on commit `cac0928`) all three met the acceptance criteria listed under stage 3.5, so the branch was merged into `main`, which deploys to the live app. 165 offline unit tests pass, none of them uses the network.
@@ -72,7 +107,6 @@ What changed:
 ## To do next
 
 - [ ] Live runs of Q2 and Q3 on the two fixes made after runs 14 and 16.
-- [ ] Q3: "המשרד להגנת הצרכן" (run 16) is not corrected to "הרשות להגנת הצרכן ולסחר הוגן", so the contact has no link. Only "הוועדה" is corrected now.
 - [ ] If 14ג is ever left uncited, its first sub-section is quoted, and that is the list of details the seller must disclose. The right to cancel is in (ג).
 - [ ] The quotes can be long and hard to read (24(ב) with its reference to the compulsory education law).
 

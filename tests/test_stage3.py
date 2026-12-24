@@ -181,7 +181,7 @@ class Page(unittest.TestCase):
                 at.query_params["debug"] = "1"
             at.run()
             at.text_area[0].set_value("שאלה לבדיקה")
-            at.button[0].click().run()
+            next(b for b in at.button if b.label == "קבלו תשובה").click().run()
         self.assertFalse(at.exception)
         get.assert_not_called()
         return at, "\n".join(m.value for m in at.markdown)

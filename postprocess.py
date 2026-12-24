@@ -15,7 +15,7 @@ CITE = re.compile(r"\[(\d+)\]")
 # Citation numbering
 # ---------------------------------------------------------------------------
 # The order in which the reader meets the parts on the page.
-CITED_PARTS = ("short_answer", "law_explanation", "people", "steps", "who_to_contact", "uncertainty")
+CITED_PARTS = ("short_answer", "law_explanation", "law_quotes", "people", "steps", "who_to_contact", "uncertainty")
 
 
 def _strings(value):
@@ -390,23 +390,30 @@ def drop_false_gaps(text, sub_questions: list, uncovered: list) -> str:
     return _edit_sentences(as_text(text), fix, standalone=True)
 
 
+def quote_text(parts: list) -> str:
+    """The law's words as they are, without the label that opens each part: "(א)", "(ד)(1)"."""
+    return "\n".join(re.sub(r"^(?:\([^()\s]{1,4}\))+\s*", "", part) for part in parts)
+
+
 def add_quoted_rules(result: tuple, rules: list) -> tuple:
-    """The last step on the page. rules: [(source, [verbatim parts])] for sections that answer a
-    sub-question; each one that the answer does not cite is quoted at the end of "מה החוק אומר"."""
+    """rules: [(source, [verbatim parts])] for sections that answer a sub-question; each one that
+    the answer does not cite is quoted in "law_quotes", which the page shows in its own block.
+    Runs after every step that edits sentences, so nothing changes the law's words."""
     data, cited, uncited, words = result
     known = {(s["law_title"], s["section_label"]) for s in cited}
-    added, lines = [], []
+    added, quotes = [], []
     for source, parts in rules:
         key = source["law_title"], source["section_label"]
         if key in known:
             continue
         known.add(key)
         added.append({**source, "n": len(cited) + len(added) + 1})
-        quotes = ", ".join('"' + re.sub(r"\s*\n\s*", " ", part) + '"' for part in parts)
-        lines.append(T.QUOTED_RULE.format(section=source["section_label"], law=source["law_title"], quote=quotes, n=added[-1]["n"]))
+        quotes.append({
+            "lead": T.QUOTE_LEAD.format(section=source["section_label"], law=source["law_title"]),
+            "text": quote_text(parts), "cite": f"[{added[-1]['n']}]"})
     if not added:
         return result
-    data = {**data, "law_explanation": "\n".join(filter(None, [as_text(data.get("law_explanation")), *lines]))}
+    data = {**data, "law_quotes": quotes}
     data, cited, dropped = renumber_citations(data, [*cited, *added])
     new = {(s["law_title"], s["section_label"]) for s in added}
     return data, cited, dropped + [s for s in uncited if (s["law_title"], s["section_label"]) not in new], words
@@ -480,12 +487,16 @@ def quantities(text: str) -> set:
     return out
 
 
-# There is no such committee; the model means the consumer authority.
-_NO_SUCH_BODY = re.compile(r"(?<![א-ת])(?:(ל)ה?וו?עדה|(ה)ו?ועדה) להגנת הצרכן(?: ולסחר הוגן)?")
+# There is no such committee or ministry; the model means the consumer authority.
+_NO_SUCH_BODY = re.compile(r"(?<![א-ת])([ושכהלבמ]{0,3}?)(?:וו?עדה|משרד) להגנת הצרכן(?: ולסחר הוגן)?")
 
 
 def fix_body_name(text: str) -> str:
-    return _NO_SUCH_BODY.sub(lambda m: f"{m[1] or m[2]}רשות להגנת הצרכן ולסחר הוגן", text)
+    def name(m):
+        prefix = re.sub(r"(?<=[לב])ה$", "", m[1])
+        return f"{prefix if re.search('[הלב]$', prefix) else prefix + 'ה'}רשות להגנת הצרכן ולסחר הוגן"
+
+    return _NO_SUCH_BODY.sub(name, text)
 
 
 def require_quantity_sources(data: dict, texts: dict, question: str) -> dict:
@@ -815,7 +826,7 @@ def finish(data: dict, sources: list, question: str) -> dict:
     data = check_trivial_act(data, {s["n"]: s["text"] for s in sources})
     data = drop_delivery_costs(fix_return_item(data, sources, question), sources)
     data = fix_charge_copy(data)
-    data = _map_strings(data, fix_body_name)
+    data = _map_strings(data, lambda s: _REGULATIONS_OF.sub(r"\1שר העבודה", fix_body_name(s)))
     if "דחף" in question:  # a slip the model makes: "dismissal" for "push"
         data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])(ו?ה?)הדחה(?![א-ת])", r"\1דחיפה", s))
     data = _map_strings(data, lambda s: re.sub(r"(?<![א-ת])ההדחיפה(?![א-ת])", "הדחיפה", s))  # a doubled letter
@@ -854,13 +865,19 @@ def strip_templates(value):
 # ---------------------------------------------------------------------------
 _PAST = {w: w + "ם" for w in (
     "קיבלת שילמת ביטלת קנית רכשת שלחת ביקשת הודעת פנית חתמת כתבת סיפרת עשית היית רצית ראית גילית "
-    "נפגעת הותקפת פוטרת עבדת הגשת מסרת פתחת החזרת דיברת תיעדת צילמת בחרת הסכמת נתת").split()}
-_AMBIGUOUS_PAST = {"הזמנת", "החזרת", "מסרת", "פתחת", "הודעת", "נפגעת", "פנית", "הסכמת", "בחרת", "הותקפת"}  # also nouns or "she"
+    "נפגעת הותקפת פוטרת עבדת הגשת מסרת פתחת החזרת דיברת תיעדת צילמת בחרת הסכמת נתת "
+    "התחלת הגעת דרשת שמרת מצאת הפסקת").split()}
+_AMBIGUOUS_PAST = {"הזמנת", "החזרת", "מסרת", "פתחת", "הודעת", "נפגעת", "פנית", "הסכמת", "בחרת", "הותקפת",
+                   "התחלת", "הגעת", "הפסקת"}  # also nouns or "she"
 _FUTURE = {
     "תוכל": "תוכלו", "תוכלי": "תוכלו", "תרצה": "תרצו", "תרצי": "תרצו", "תצטרך": "תצטרכו", "תצטרכי": "תצטרכו",
     "תקבל": "תקבלו", "תקבלי": "תקבלו", "תשלם": "תשלמו", "תשלמי": "תשלמו", "תבטל": "תבטלו", "תבטלי": "תבטלו",
     "תפנה": "תפנו", "תפני": "תפנו", "תחליט": "תחליטו", "תחליטי": "תחליטו", "תודיע": "תודיעו", "תודיעי": "תודיעו",
     "תבקש": "תבקשו", "תבקשי": "תבקשו", "תשלח": "תשלחו", "תשלחי": "תשלחו", "תגיש": "תגישו", "תגישי": "תגישו",
+    "תעבוד": "תעבדו", "תעבדי": "תעבדו", "תתחיל": "תתחילו", "תתחילי": "תתחילו", "תגיע": "תגיעו", "תגיעי": "תגיעו",
+    "תדרוש": "תדרשו", "תדרשי": "תדרשו", "תשמור": "תשמרו", "תשמרי": "תשמרו", "תדע": "תדעו", "תדעי": "תדעו",
+    "תבדוק": "תבדקו", "תבדקי": "תבדקו", "תחתום": "תחתמו", "תחתמי": "תחתמו", "תמסור": "תמסרו", "תמסרי": "תמסרו",
+    "תחזיר": "תחזירו", "תחזירי": "תחזירו",
 }
 _POSSESSIVE = {"שלך": "שלכם", "אותך": "אתכם", "עליך": "עליכם", "עלייך": "עליכם", "אליך": "אליכם", "אלייך": "אליכם",
                "ממך": "מכם", "בשבילך": "בשבילכם", "לך": "לכם", "אצלך": "אצלכם", "איתך": "איתכם", "עצמך": "עצמכם",
@@ -869,7 +886,7 @@ _ABLE = {"יכול": "יכולים", "יכולה": "יכולים", "רשאי": "
          "צריך": "צריכים", "צריכה": "צריכים", "חייב": "חייבים", "חייבת": "חייבים", "רוצה": "רוצים"}
 _YOU_ARE = re.compile(rf"(?<![א-ת])([ושכ]{{0,2}})(?:אתה|את)(\s+(?:לא\s+|גם\s+|עדיין\s+)?)({'|'.join(_ABLE)})(?![א-ת])")
 _YOU = re.compile(r"(?<![א-ת])([ושכ]{0,2})אתה(?![א-ת])")
-_SINGULAR = re.compile(rf"(?<![א-ת])([ושכ]{{0,2}})({'|'.join(sorted({*_PAST, 'הזמנת', *_FUTURE, *_POSSESSIVE}, key=len, reverse=True))})(?![א-ת])")
+_SINGULAR = re.compile(rf"(?<![א-ת])([ושכ]{{0,2}}|ו?[שמ]?(?:לכש|כש))({'|'.join(sorted({*_PAST, 'הזמנת', *_FUTURE, *_POSSESSIVE}, key=len, reverse=True))})(?![א-ת])")
 _LAW_QUOTE = re.compile(r'(”[^“\n]*“|“[^”\n]*”|(?<![א-ת])"[^"\n]{2,}"(?![א-ת]))')
 _BEFORE_YOU = {"אם", "אז", "גם", "כך", "כי", "לא", "כבר", "ואז", "ואם", "עדיין", "רק", "כאשר", "אחרי", "לאחר", "מה", "עד"}
 
@@ -1228,20 +1245,129 @@ def _swap(pattern: re.Pattern, new_name: str, value):
     return _map_strings(value, lambda s: pattern.sub(lambda m: m[1].replace("ה", "") + new_name, s))
 
 
+# Regulations are the minister's, whatever body the model credits them to.
+_REGULATIONS_OF = re.compile(
+    r"((?<![א-ת])[ושהבלמכ]{0,3}תקנות(?:\s+(?!אתר|באתר|של|מול|עם|אצל|דרך)[א-ת]+){0,3}?\s+(?:של\s+)?)"
+    rf"ה?(?:מינהל הסדרה ואכיפת חוקי ה?עבודה|משרד העבודה{_MINISTRY_TAIL})(?![א-ת])")
+_CONTACT_BEFORE = re.compile(
+    r"(?<![א-ת])ו?(?:ש?ל?(?:פנות|התקשר|התלונן|דווח|שאול|ברר|התייעץ|היעזר|הגיש)|פני[יה]ה|תלונה|פנו|אצל|מול)(?![א-ת])[^.;,]*$")
+
+
 def update_labour_names(data: dict) -> dict:
     """Replace outdated labour-authority names (call only when the topic is employment).
 
     Where the reader is told whom to turn to, every old name becomes the enforcement
-    administration. Elsewhere the minister stays a minister, under the current title:
+    administration. Elsewhere a minister or a ministry stays one, under the current title:
     the law gives powers to the minister, and handing them to another body would be wrong.
     """
-    out = {}
-    for key, value in data.items():
-        if key in ("steps", "who_to_contact"):
-            out[key] = _swap(_OLD_NAMES, T.LABOUR_BODY, value)
-        else:
-            out[key] = _swap(_MINISTER, "שר העבודה", _swap(_NOT_MINISTER, T.LABOUR_BODY, value))
+    def in_text(text):
+        def swap(m):
+            if _CONTACT_BEFORE.search(text[: m.start()] + " ") or not re.search("שר העבודה|משרד העבודה", m[0]):
+                return m[1].replace("ה", "") + T.LABOUR_BODY
+            return m[1] + ("משרד העבודה" if "משרד" in m[0] else "שר העבודה")
+
+        return _OLD_NAMES.sub(swap, text)
+
+    return {
+        key: _swap(_OLD_NAMES, T.LABOUR_BODY, value) if key == "who_to_contact" else _map_strings(value, in_text)
+        for key, value in data.items()
+    }
+
+
+# ---------------------------------------------------------------------------
+# A step states the limit instead of sending the reader to the regulations
+# ---------------------------------------------------------------------------
+_CHECKS_REGULATIONS = re.compile(
+    r",?\s*(?<![א-ת])ו?ל(?:בדוק|ברר|עיין|קרוא|חפש|ראות|וודא|היעזר|הסתכל)(?![א-ת])[^.;]*?(?<![א-ת])[בהלומ]{0,2}תקנות(?![א-ת])[^.;]*[.;]?"
+    r"|(?<![א-ת])לפנות [^.;]*?(?:מידע|פרטים|בירור|הסבר)[^.;]*?(?<![א-ת])[בהלומ]{0,2}תקנות(?![א-ת])[^.;]*[.;]?")
+
+
+def _hours_in(text: str):
+    """{"day": "8", "week": "40"} from the words of the law, or None."""
+    m = re.search(r"לא יועסק נער יותר מ(\S+) שעות עבודה ליום ו(\S+) שעות עבודה לשבוע", text)
+    day, week = (_number(m[1]), _number(m[2])) if m else (None, None)
+    return {"day": f"{day[0]:g}", "week": f"{week[0]:g}"} if day and week else None
+
+
+def _hours_limit(text: str, ages: list):
+    hours = _hours_in(text)
+    return T.LIMIT_HOURS.format(**hours) if hours else None
+
+
+# "the law gives no number of hours", next to a section that gives one
+_NO_HOURS_CLAUSE = re.compile(
+    r",? ?(?<![א-ת])(?:ולכן|אך|אבל|לכן) (?:החוק|הסעיף|המקורות) (?:אינו|לא|אינם) (?:קובע|מציינ|מציין|מפרט)(?:ים)? (?:את )?ה?מספר[^.,;\[]*?(?=\s*(?:\[|[.,;]|$))")
+_NO_HOURS_LINE = re.compile(r"שעות.*(?:אינו|לא|אינן|אינם) (?:מצוינ|מצוין|מופיע|מפורט|כתוב)\S* (?:במקורות|בחוק|בסעיפים)")
+_HOURS_BY_REGULATION = re.compile(r"מספר ה?שעות[^.,;\[]*?(?<![א-ת])בתקנות(?: שיקבע השר| השר| של שר העבודה)?(?![א-ת])")
+
+
+def _say_hours(data: dict, texts: dict) -> dict:
+    """Section 2א leaves the hours of holiday work to regulations, and the general limit is in
+    section 20. The first is true and stays; "there is no number" goes, and the short answer
+    gives the general limit too."""
+    n, hours = next(((n, h) for n, text in texts.items() if (h := _hours_in(text))), (None, None))
+    if not hours:
+        return data
+    out = dict(data)
+    if isinstance(data.get("law_explanation"), str):
+        parts = data["law_explanation"].split("\n")
+        out["law_explanation"] = "\n".join(
+            _NO_HOURS_CLAUSE.sub("", p) if "שעות" in p else p for p in parts)
+    if isinstance(data.get("uncertainty"), str):
+        out["uncertainty"] = "\n".join(s for s in data["uncertainty"].split("\n") if not _NO_HOURS_LINE.search(s))
+    short = data.get("short_answer")
+    if isinstance(short, str) and not {f for f in re.findall(r"\d+", CITE.sub("", short))} & set(hours.values()):
+        out["short_answer"] = _HOURS_BY_REGULATION.sub(
+            lambda m: f"{m[0]} {T.LIMIT_HOURS_RULE.format(**hours, n=n)}", short, count=1)
     return out
+
+
+def _night_limit(text: str, ages: list):
+    if not re.search(r"(?:נער|ילד) לא יועסק[^.]*בלילה", text):
+        return None
+    m = re.search(r"”לילה“, לגבי ילד[^:]*?(\d{2}:\d{2}) ובין (\d{2}:\d{2})", text)
+    # For someone older the hours depend on whether compulsory education still covers them.
+    return T.LIMIT_NIGHT.format(start=m[1], end=m[2]) if m and ages and max(ages) < 16 else T.LIMIT_NIGHT_OTHER
+
+
+def _breaks_limit(text: str, ages: list):
+    return T.LIMIT_BREAKS if re.search(r"תופסק עבודתו למנוחה", text) else None
+
+
+# (what the step is about, the limit as the law's text gives it)
+_LIMITS = [(re.compile(r"שעות(?! הלילה)|שעתי|משך העבודה"), _hours_limit), (re.compile(r"ליל"), _night_limit),
+           (re.compile(r"הפסק|מנוחה"), _breaks_limit)]
+
+
+def state_limits(result: tuple, texts: dict, ages: list) -> tuple:
+    """"לבדוק את התקנות לגבי מספר השעות" -> the limit itself, when a cited section states it.
+    texts: {n: whole text} of the cited sections. Every number is read from that text."""
+    original, cited, uncited, words = result
+    data = _say_hours(original, texts)
+    steps, changed = [], data != original
+    for step in data.get("steps") or []:
+        m = _CHECKS_REGULATIONS.search(step) if isinstance(step, str) else None
+        limits = []
+        for topic, limit_of in _LIMITS if m else []:
+            if topic.search(m[0]):
+                limits += next(([f"{said} [{n}]"] for n, text in texts.items() if (said := limit_of(text, ages))), [])
+        if not limits:
+            steps.append(step)
+            continue
+        changed = True
+        rest = (step[: m.start()].strip(" ,;"), step[m.end():].strip())
+        steps += [s for s in rest if s and not re.fullmatch(r"לפנות ל\S+", s)] + limits
+    if not changed:
+        return result
+
+    def said_elsewhere(i):
+        amounts = quantities(steps[i])
+        return amounts and any(j != i and amounts <= quantities(s) and (s != steps[i] or j < i)
+                               for j, s in enumerate(steps) if isinstance(s, str))
+
+    steps = [s for i, s in enumerate(steps) if not said_elsewhere(i) or s in original["steps"]]
+    data, still_cited, dropped = renumber_citations({**data, "steps": list(dict.fromkeys(steps))}, cited)
+    return data, still_cited, dropped + uncited, words
 
 
 # ---------------------------------------------------------------------------

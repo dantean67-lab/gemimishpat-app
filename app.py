@@ -70,16 +70,36 @@ p.gm-sub { text-align: center; opacity: 0.85; font-size: 1.1rem; margin-top: 0.2
 .gm-emergency li { font-weight: 600; font-size: 1.05rem; }
 .gm-short { background: #12324a; border: 1px solid #3fa2e8; color: #ffffff; font-size: 1.15rem; font-weight: 500; }
 .gm-section { background: #161b26; border: 1px solid #2a3245; color: #e8ecf4; }
-.gm-uncertain { background: #262a30; border: 1px solid #555c66; color: #c3c8d0; font-size: 0.92rem; }
+.gm-uncertain { background: #2b2414; border: 1px solid #7a6228; color: #eadfc2; font-size: 0.97rem; }
+.gm-uncertain h4 { color: #f0cd7c; }
+.gm-short, .gm-section, .gm-uncertain { padding: 1rem 1.1rem; margin: 0.8rem 0; overflow-wrap: anywhere; }
+.gm-short p, .gm-section p { margin: 0 0 0.5rem 0; }
+.gm-section li, .gm-uncertain li { margin-bottom: 0.45rem; }
+.gm-quotes { margin-top: 0.8rem; }
+.gm-quotes-title { font-weight: 700; font-size: 0.95rem; color: #D4A537; }
+.gm-quote { border-right: 3px solid #D4A537; padding: 0.1rem 0.8rem 0.1rem 0; margin: 0.5rem 0 0.8rem 0; font-size: 0.92rem; color: #cfd6e4; }
+.gm-quote-lead { font-weight: 500; opacity: 0.85; }
 .gm-raw { background: #1e1e1e; border: 1px solid #444; color: #ddd; white-space: pre-wrap; }
 .gm-final { background: #1d2b22; border: 1px solid #3c7a52; color: #dcefe2; font-size: 0.95rem; }
 .gm-contact-name { font-weight: 700; }
 .gm-sources a { color: #8cc8ff; text-decoration: none; }
-a.gm-cite { color: #8cc8ff; text-decoration: none; font-size: 0.85em; vertical-align: super; }
+a.gm-cite { color: #8cc8ff; text-decoration: none; font-size: 0.85em; vertical-align: super; line-height: 1; padding: 0.2em 0.15em; }
 a.gm-cite:hover { text-decoration: underline; }
 .gm-sources a:hover { text-decoration: underline; }
 .gm-attrib { font-size: 0.8rem; opacity: 0.7; margin: 0.5rem 0 0 0; }
-.gm-lawtext { direction: rtl; text-align: right; line-height: 1.7; margin-bottom: 0.9rem; font-size: 0.93rem; }
+.gm-lawtext { direction: rtl; text-align: right; line-height: 1.7; margin-bottom: 0.9rem; font-size: 0.93rem; overflow-wrap: anywhere; }
+
+/* example buttons: two in a row, on a phone too (st.columns would stack them) */
+.st-key-gm_examples { display: grid !important; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+.st-key-gm_examples > div { width: 100% !important; min-width: 0; }
+.st-key-gm_examples button { min-height: 48px; padding: 0.4rem 0.5rem; }
+.st-key-gm_examples button p { text-align: center; }
+.st-key-gm_submit button { min-height: 48px; }
+p.gm-examples-title { font-size: 0.95rem; opacity: 0.85; margin: 0.4rem 0 0 0; }
+@media (max-width: 640px) {
+    .block-container, [data-testid="stMainBlockContainer"] { padding-left: 1rem !important; padding-right: 1rem !important; }
+    .gm-section ul, .gm-section ol, .gm-uncertain ul { padding-right: 1.2em !important; }
+}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -778,13 +798,14 @@ def rules_to_quote(retrieval: dict, question: str) -> list:
 
 
 def complete_answer(data: dict, retrieval: dict, self_harm: bool, question: str) -> tuple:
-    """Everything between the model's JSON and render_answer. The quotes come last, so that they
-    also make up for a citation that the check removed, and nothing edits the law's words."""
+    """Everything between the model's JSON and render_answer. The quotes and the limits come after
+    the check: they make up for a citation that it removed, and nothing edits the law's words."""
     result = finalize_answer(data, retrieval, self_harm, question)
     result = F.verify_answer(result, question, retrieval["plan"].get("people", []))
     if self_harm or not (P.as_text(result[0].get("law_explanation")) or result[0]["steps"]):
         return result
-    return P.add_quoted_rules(result, rules_to_quote(retrieval, question))
+    result = P.add_quoted_rules(result, rules_to_quote(retrieval, question))
+    return P.state_limits(result, {s["n"]: W.whole_text(s) for s in result[1]}, W.mentioned_ages(question))
 
 
 def _as_list(value) -> list:
@@ -795,11 +816,12 @@ def _as_list(value) -> list:
     return [value]
 
 
-_CITE_TOKEN = re.compile(r"\[(\d+)\]")
+_CITE_TOKEN = re.compile(r"\s*\[(\d+)\]")
 
 
 def esc_cited(value, by_n: dict) -> str:
-    """Escape model text and turn every [n] into a link to that source."""
+    """Escape model text and turn every [n] into a link to that source, set apart from the
+    word before it but on the same line."""
     out = esc(value)
 
     def _sub(m):
@@ -807,7 +829,7 @@ def esc_cited(value, by_n: dict) -> str:
         if not s:
             return m.group(0)
         url = html.escape(s["url"], quote=True)
-        return f'<a class="gm-cite" href="{url}" target="_blank" rel="noopener">[{m.group(1)}]</a>'
+        return f'&nbsp;<a class="gm-cite" href="{url}" target="_blank" rel="noopener">[{m.group(1)}]</a>'
 
     return _CITE_TOKEN.sub(_sub, out)
 
@@ -873,10 +895,16 @@ def render_answer(data: dict, cited: list, uncited: list, search_words: list) ->
                 people_items.append(f"<li><b>{who}</b>{' — ' + pos if pos else ''}</li>")
         elif str(p).strip():
             people_items.append(f"<li>{esc_cited(p, by_n)}</li>")
-    if explanation or people_items:
+    quotes = "".join(
+        f'<div class="gm-quote"><span class="gm-quote-lead">{esc(q["lead"])}</span><br>'
+        f'{esc(chr(34) + q["text"] + chr(34))}{esc_cited(q["cite"], by_n)}</div>'
+        for q in _as_list(data.get("law_quotes")))
+    if explanation or people_items or quotes:
         body = f"<p>{esc_cited(explanation, by_n)}</p>" if explanation else ""
         if people_items:
             body += f"<ul>{''.join(people_items)}</ul>"
+        if quotes:
+            body += f'<div class="gm-quotes"><span class="gm-quotes-title">{esc(T.QUOTES_TITLE)}</span>{quotes}</div>'
         box("gm-section", body, "מה החוק אומר")
 
     steps = [s for s in _as_list(data.get("steps")) if str(s).strip()]
@@ -905,7 +933,8 @@ def render_answer(data: dict, cited: list, uncited: list, search_words: list) ->
 
     uncertainty = P.as_text(data.get("uncertainty"))
     if uncertainty:
-        box("gm-uncertain", esc_cited(uncertainty, by_n), "מה לא בטוח")
+        lis = "".join(f"<li>{esc_cited(line, by_n)}</li>" for line in uncertainty.split("\n") if line.strip())
+        box("gm-uncertain", f"<ul>{lis}</ul>", "מה לא בטוח")
 
     render_sources(cited, uncited, search_words)
 
@@ -954,14 +983,26 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+def fill_question(text: str) -> None:
+    """An example only fills the box. The reader sends it, so a click costs no requests."""
+    st.session_state["question"] = text
+
+
+st.markdown(f'<p class="gm-examples-title">{esc(T.EXAMPLES_TITLE)}</p>', unsafe_allow_html=True)
+with st.container(key="gm_examples"):
+    for label, example in T.EXAMPLES:
+        st.button(label, on_click=fill_question, args=(example,), use_container_width=True)
+
 question = st.text_area(
     "מה קרה? תארו את המצב במילים שלכם",
     max_chars=MAX_CHARS,
     placeholder="מה עושים כש... / האם זה חוקי ש...",
     height=140,
+    key="question",
 )
 
-if st.button("קבלו תשובה", type="primary", use_container_width=True):
+if st.button("קבלו תשובה", type="primary", use_container_width=True, key="gm_submit"):
     q = normalize_question(question)
     if not q:
         st.warning("נראה שעוד לא כתבתם שאלה. ספרו לנו במשפט או שניים מה קרה, ונשתדל לעזור 🙂")
@@ -974,12 +1015,19 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
         if not llm_have_key():
             st.error("חסר מפתח הגישה לשירות התשובות (GROQ_API_KEY). יש להוסיף אותו בהגדרות ה-Secrets של האפליקציה.")
         else:
-            raw = None
-            with st.spinner("🔎 מחפש בספר החוקים הפתוח..."):
-                retrieval = W.retrieve(q)
-            sources, usable = retrieval["sources"], W.fitting_sources(retrieval)
-            try:
-                with st.spinner("✍️ כותב תשובה..."):
+            raw = data = result = problem = None
+            with st.status(T.PROGRESS[0], expanded=True) as status:
+                shown = [T.PROGRESS[0]]
+
+                def next_step(i: int) -> None:
+                    st.markdown(f"✓ {shown[-1].rstrip('…')}")
+                    shown.append(T.PROGRESS[i])
+                    status.update(label=T.PROGRESS[i], expanded=True)
+
+                retrieval = W.retrieve(q, on_check=lambda: next_step(1))
+                sources, usable = retrieval["sources"], W.fitting_sources(retrieval)
+                next_step(2)
+                try:
                     raw = ask_groq(
                         q,
                         is_emergency,
@@ -991,16 +1039,23 @@ if st.button("קבלו תשובה", type="primary", use_container_width=True):
                         ])),
                         W.format_people_for_prompt(retrieval["plan"].get("people", [])),
                     )
-            except RateLimited:
-                st.warning("המכסה החינמית התמלאה לרגע. נסו שוב בעוד דקה.")
-            except Exception:
-                st.error("משהו השתבש בקבלת התשובה. נסו שוב בעוד רגע.")
+                except RateLimited:
+                    problem = st.warning, "המכסה החינמית התמלאה לרגע. נסו שוב בעוד דקה."
+                except Exception:
+                    problem = st.error, "משהו השתבש בקבלת התשובה. נסו שוב בעוד רגע."
+                if raw is not None:
+                    data = parse_answer(raw)
+                    if data is not None:
+                        next_step(3)
+                        result = complete_answer(data, retrieval, flags["self_harm"], q)
+                failed = not (raw or "").strip()
+                status.update(label=T.PROGRESS_FAILED if failed else T.PROGRESS_DONE,
+                              state="error" if failed else "complete", expanded=False)
+            if problem:
+                problem[0](problem[1])
 
             if raw is not None:
-                data = parse_answer(raw)
-                if data is not None:
-                    with st.spinner("🔍 בודק את התשובה מול נוסח החוק..."):
-                        result = complete_answer(data, retrieval, flags["self_harm"], q)
+                if result is not None:
                     render_answer(*result)
                 elif raw.strip():
                     text = clean_citations(P.strip_urls(strip_phones(raw)[0]), {s["n"] for s in usable})[0]

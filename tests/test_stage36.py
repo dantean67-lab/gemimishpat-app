@@ -96,7 +96,7 @@ class Faithfulness(unittest.TestCase):
         self.assertEqual(self.chat.call_args.args[0], F.MODEL)
         self.assertNotIn(F.MODEL, (app.MODEL, W.PLANNER_MODEL))
         sent = self.chat.call_args.args[1][1]["content"].split("SENTENCES:\n")[1]
-        self.assertEqual(sent, "1. חלק ראשון; חלק שני של המשפט [1].")
+        self.assertEqual(sent, "1. חלק ראשון; חלק שני של המשפט [1].\n2. (language only) לשמור את הקבלה")
 
     def test_size_and_full_text(self):
         long = "\n".join(f"({c}) " + "מילה " * 300 for c in "אבגדהו")
@@ -109,7 +109,7 @@ class Faithfulness(unittest.TestCase):
 
     def test_page_checks_the_answer(self):
         with open(app.__file__, encoding="utf-8") as f:
-            self.assertRegex(f.read(), r"result = complete_answer\(data, retrieval, flags\[.self_harm.\], q\)\n\s+render_answer\(\*result\)")
+            self.assertRegex(f.read(), r"(?s)result = complete_answer\(data, retrieval, flags\[.self_harm.\], q\).*render_answer\(\*result\)")
 
 
 class Units(unittest.TestCase):
@@ -516,10 +516,9 @@ class CoverageByCode(unittest.TestCase):
     def test_received_but_not_cited_is_quoted(self):
         for status in ("applies", "depends"):
             data, cited, uncited, _ = self.answer(status, uncertainty="המקורות אינם מציינים במדויק את מספר השעות המקסימלי המותר לנער בן 15 בחופשה, ולכן יש לבדוק\nלא כתוב אם העבודה קשה")
-            lines = data["law_explanation"].split("\n")
-            blocks = S20_FULL.split("\n")
-            self.assertEqual(lines[1:], [f'לפי סעיף 20 בחוק עבודת הנוער: "{blocks[0]}", "{blocks[3]}" [4]',
-                                         f'לפי סעיף 22 בחוק עבודת הנוער: "{S22_FULL.splitlines()[0]}" [5]'])
+            self.assertEqual(data["law_quotes"], [
+                {"lead": "לפי סעיף 20 בחוק עבודת הנוער:", "text": S20_FULL.splitlines()[0][4:], "cite": "[4]"},
+                {"lead": "לפי סעיף 22 בחוק עבודת הנוער:", "text": S22_FULL.splitlines()[0][4:], "cite": "[5]"}])
             self.assertEqual([s["section_number"] for s in cited], ["2א", "24", "40א", "20", "22"])
             self.assertEqual([s["n"] for s in cited], [1, 2, 3, 4, 5])
             self.assertEqual(uncited, [])
@@ -528,17 +527,18 @@ class CoverageByCode(unittest.TestCase):
     def test_a_defined_term_brings_its_definition(self):
         data, *_ = self.answer(law_explanation="מותר [1]. עד 8 שעות [2]. הפסקה [3]. שכר [5].")
         a, b, _ = S24_FULL.split("\n")
-        self.assertEqual(data["law_explanation"].split("\n")[1:], [f'לפי סעיף 24 בחוק עבודת הנוער: "{a}", "{b}" [5]'])
+        self.assertEqual(data["law_quotes"], [{"lead": "לפי סעיף 24 בחוק עבודת הנוער:", "text": f"{a[4:]}\n{b[4:]}", "cite": "[5]"}])
 
     def test_everything_cited_adds_nothing(self):
         text = "מותר [1]. עד 8 שעות [2]. הפסקה [3]. אסור בלילה [4]. שכר [5]."
-        self.assertEqual(self.answer(law_explanation=text)[0]["law_explanation"], text)
+        data, *_ = self.answer(law_explanation=text)
+        self.assertEqual((data["law_explanation"], data.get("law_quotes")), (text, None))
 
     def test_a_citation_removed_by_the_check_is_made_up_for(self):
         data, cited, *_ = self.answer(law_explanation="מותר [1]. עד 8 שעות [2]. הפסקה [3]. אסור תמיד [4]. שכר [5].",
                                       verdicts=[{"id": 4, "status": "not_supported"}])
         self.assertNotIn("אסור תמיד", data["law_explanation"])
-        self.assertIn('לפי סעיף 24 בחוק עבודת הנוער: "', data["law_explanation"])
+        self.assertEqual([q["lead"] for q in data["law_quotes"]], ["לפי סעיף 24 בחוק עבודת הנוער:"])
         self.assertEqual(len(cited), 5)
 
     def test_the_exact_false_line_of_run_10(self):

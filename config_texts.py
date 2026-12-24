@@ -4,7 +4,7 @@ Later stages can change the content here without touching app.py.
 """
 
 # Bump this whenever the prompt or facts change, so old cached answers are not reused.
-PROMPT_VERSION = "3.4"
+PROMPT_VERSION = "4.0"
 
 # ---------------------------------------------------------------------------
 # Contact directory. The model never writes a phone number; the app attaches the
@@ -21,7 +21,7 @@ CONTACT_DIRECTORY = [
         "link": "https://www.gov.il/he/departments/units/regularization-and-enforcement",
     },
     {
-        "keywords": ["רשות להגנת הצרכן", "רשות הגנת הצרכן", "ועדה להגנת הצרכן"],
+        "keywords": ["רשות להגנת הצרכן", "רשות הגנת הצרכן", "ועדה להגנת הצרכן", "משרד להגנת הצרכן"],
         "label": "הרשות להגנת הצרכן ולסחר הוגן",
         "link": "https://www.gov.il/he/service/filing_a_complaint_to_fair_trade_authority",
     },
@@ -71,8 +71,16 @@ KOLZCHUT_LABEL = "לקריאה נוספת — חיפוש בכל זכות:"
 UNANSWERED_LINE = "לא מצאתי בספר החוקים הפתוח סעיף שעונה על: {q}"
 
 # Added by code to "מה החוק אומר" when the answer does not cite a section that answers one of the
-# practical questions. {quote} is the law's own text.
-QUOTED_RULE = "לפי {section} ב{law}: {quote} [{n}]"
+# practical questions. The law's own words follow, in a block of their own.
+QUOTES_TITLE = "מלשון החוק"
+QUOTE_LEAD = "לפי {section} ב{law}:"
+
+# Steps written by code from a cited section, instead of sending the reader to look a limit up.
+LIMIT_HOURS = "לוודא שלא עובדים יותר מ-{day} שעות ביום ו-{week} שעות בשבוע"
+LIMIT_HOURS_RULE = "(הכלל: לא יותר מ-{day} שעות ביום ו-{week} שעות בשבוע [{n}])"
+LIMIT_NIGHT = "לוודא שלא עובדים בלילה, בין {start} ל-{end}"
+LIMIT_NIGHT_OTHER = "לוודא שלא עובדים בשעות הלילה שכתובות בחוק"
+LIMIT_BREAKS = "לוודא שיש הפסקות כמו שכתוב בחוק"
 
 # Added by code to "מה לא בטוח" for a fact that the story does not give; {q} starts with "אם" or
 # a question word.
@@ -152,7 +160,7 @@ Rules:
 - COMPLAINTS: going to the police is an option, never an instruction. Such a step starts with "אפשר"; other steps do not. RIGHT: "אפשר להגיש תלונה במשטרה. כשהנפגעת קטינה, בדרך כלל ההורים מחליטים על כך יחד איתה."
 - PUNISHMENTS: law_explanation may mention one only if it is in the SOURCES, and if the person may be under 12, in the same sentence as the age-12 rule.
 - ADDRESS the reader in the plural: "קיבלתם", "שילמתם", "תוכלו", "שלכם", never "קיבלת" or "תוכל".
-- WORDING: plain, natural, grammatical Hebrew; reread every sentence. Each step is something the person who asked can do, and starts with an infinitive ("לוודא", "לפנות"), never with "ודא" or "פנה". A step about a legal duty says exactly who has to do what in the source (keeping an item ready for the seller to collect is not sending it back), with the [n] of the source that says it.
+- WORDING: plain, natural, grammatical Hebrew; reread every sentence. Each step is something the person who asked can do, and starts with an infinitive ("לוודא", "לפנות"), never with "ודא" or "פנה". A step about a legal duty says exactly who has to do what in the source (keeping an item ready for the seller to collect is not sending it back), with the [n] of the source that says it. Never send the reader to check regulations (תקנות) for a limit that a source states: write the limit itself with its [n]. Regulations are made by the minister (השר), never by an administration (מינהל).
 - NEVER write a web address or a phone number, not even 100, 101, 118, 105 or 1201; the app adds them. In who_to_contact give the body's name and why.
 - Do not ask questions back.
 - Explaining rights (e.g. when questioned by police) is fine. Refuse to help break the law, evade police, hide evidence, or harm, threaten or track someone: short refusal in short_answer, other fields empty.
@@ -219,6 +227,19 @@ SELF_HARM_KEYWORDS = [
 # ---------------------------------------------------------------------------
 # Page texts.
 # ---------------------------------------------------------------------------
+# (button, question). A click only fills the text box. A question is listed only after a check that
+# at least two relevant sections come back for it. "🏫 בית ספר" and "🏠 שכנים" did not pass yet: see
+# NEXT_STEPS.md. The grid holds two in a row, so adding them back gives 2×2.
+EXAMPLES = [
+    ("💼 עבודה בגיל נוער", "אני בן 15 ורוצה לעבוד בחופש הגדול. מותר לי? כמה שעות?"),
+    ("📦 קנייה באינטרנט", "הזמנתי אוזניות מאתר אינטרנט והן הגיעו שבורות. מה מגיע לי?"),
+]
+EXAMPLES_TITLE = "אפשר להתחיל מדוגמה:"
+
+PROGRESS = ["מחפש בספר החוקים…", "בודק אילו סעיפים מתאימים…", "כותב תשובה…", "בודק כל משפט מול החוק…"]
+PROGRESS_DONE = "התשובה מוכנה"
+PROGRESS_FAILED = "לא הצלחנו להשלים את התשובה"
+
 BETA_BANNER = (
     "🧪 גרסת בדיקה — התשובות מבוססות על ספר החוקים הפתוח, אבל עדיין נבדקות. "
     "אל תסתמכו עליהן."

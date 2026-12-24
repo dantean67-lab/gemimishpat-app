@@ -1059,21 +1059,31 @@ def fitting_sources(retrieval: dict) -> list:
 MAX_QUOTE_CHARS = 450
 
 
-def main_rule(source: dict, ages: list) -> list:
-    """The section's own words, never a paraphrase: its first sub-section, and the sub-section
-    that defines a term used there ("לילה"). A first sub-section about another age gives way
-    to the next one."""
-    text = source["text"]
-    try:  # the source may hold only a part of a long section
-        text = next(s["text"] for s in fetch_law_sections(source["law_title"]) if _key(s) == _key(source))
+# Sections whose main rule is not in their first sub-section. 14ג opens with what the seller has
+# to disclose; the right to cancel is in (ג).
+MAIN_SUBSECTION = {("חוק הגנת הצרכן", "14ג"): "(ג)"}
+
+
+def whole_text(source: dict) -> str:
+    """The source may hold only a part of a long section."""
+    try:
+        return next(s["text"] for s in fetch_law_sections(source["law_title"]) if _key(s) == _key(source))
     except Exception:
-        pass
-    blocks = _blocks(text)
+        return source["text"]
+
+
+def main_rule(source: dict, ages: list) -> list:
+    """The section's own words, never a paraphrase: its main sub-section, usually the first, and
+    a sub-section that defines a term used there by a time, an age or an amount ("לילה"). A
+    first sub-section about another age gives way to the next one."""
+    blocks = _blocks(whole_text(source))
     usable = [b for b in blocks if not _mark_rules_by_age({**source, "text": b}, ages).startswith("[DOES NOT APPLY")] or blocks
-    rule = usable[0]
+    label = MAIN_SUBSECTION.get((source["law_title"], source["section_number"]))
+    rule = next((b for b in blocks if label and b.startswith(label)), usable[0])
     out = [_trim(rule, MAX_QUOTE_CHARS + 250)]
     for block in blocks:
-        used = [t for t in re.findall(r"”([^“]{2,30})“(?=,| –| פירוש)", block)
+        used = [t for line in block.split("\n") if P.quantities(line) or re.search(r"\d{1,2}:\d{2}", line)
+                for t in re.findall(r"”([^“]{2,30})“(?=,| –| פירוש)", line)
                 if re.search(rf"(?<![א-ת])[ושהבלמכ]{{0,3}}{re.escape(t)}(?![א-ת])", rule)]
         if block != rule and used:
             out.append(block if len(block) <= MAX_QUOTE_CHARS else _trim(
@@ -1132,10 +1142,10 @@ def add_age_question(plan: dict, laws: list, question: str) -> dict:
 LAST_RETRIEVE_ERROR = None  # set when the search failed, so a test run can see why
 
 
-def retrieve(question: str) -> dict:
+def retrieve(question: str, on_check=None) -> dict:
     """Return {"status": "ok"|"none"|"error", "sources": [...], "plan": {...}, "laws": [...],
     "unanswered": [sub-questions with no matching section], "check": see check_sections}.
-    Never raises."""
+    on_check() is called when the search is over and the check begins. Never raises."""
     global LAST_RETRIEVE_ERROR
     LAST_RETRIEVE_ERROR = None
     plan = plan_query(question)
@@ -1146,6 +1156,8 @@ def retrieve(question: str) -> dict:
         plan = add_age_question(plan, laws, question)
         chosen, unanswered = select_sections(question, laws, plan["keywords"], plan["sub_questions"])
         about = " ".join([question, *plan["keywords"], *plan["sub_questions"]])
+        if on_check:
+            on_check()
         sources, check = check_sections(question, chosen, plan["sub_questions"], about)
         if LAST_PLAN_ERROR and LAST_CHECK_ERROR:
             # The small model is unavailable: these sections only share words with the question,
